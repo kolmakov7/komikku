@@ -5,6 +5,7 @@ import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalView
+import eu.kanade.domain.ai.AiTranslatePreferences
 import eu.kanade.presentation.more.settings.Preference
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderBottomButton
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderOrientation
@@ -113,6 +114,9 @@ object SettingsReaderScreen : SearchableSettings {
             // SY -->
             getPageDownloadingGroup(readerPreferences = readerPref),
             getForkSettingsGroup(readerPreferences = readerPref),
+            // KMK -->
+            getAiTranslateGroup(),
+            // KMK <--
             // SY <--
         )
     }
@@ -674,5 +678,45 @@ object SettingsReaderScreen : SearchableSettings {
             ),
         )
     }
+
     // SY <--
+    // KMK -->
+    @Composable
+    private fun getAiTranslateGroup(): Preference.PreferenceGroup {
+        val aiPref = remember { Injekt.get<eu.kanade.domain.ai.AiTranslatePreferences>() }
+        val enabled by aiPref.enabled.collectAsState()
+        return Preference.PreferenceGroup(
+            title = stringResource(KMR.strings.pref_ai_translate_category),
+            preferenceItems = persistentListOf(
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = aiPref.enabled,
+                    title = stringResource(KMR.strings.pref_ai_translate_enabled),
+                    subtitle = stringResource(KMR.strings.pref_ai_translate_enabled_summary),
+                ),
+                Preference.PreferenceItem.ListPreference(
+                    preference = aiPref.sourceLang,
+                    entries = AiTranslatePreferences.sourceLanguages.toMap().toImmutableMap(),
+                    title = stringResource(KMR.strings.pref_ai_translate_source_lang),
+                    enabled = enabled,
+                ),
+                Preference.PreferenceItem.ListPreference(
+                    preference = aiPref.targetLang,
+                    entries = AiTranslatePreferences.targetLanguages.toMap().toImmutableMap(),
+                    title = stringResource(KMR.strings.pref_ai_translate_target_lang),
+                    enabled = enabled,
+                ),
+                Preference.PreferenceItem.EditTextPreference(
+                    preference = aiPref.endpoint,
+                    title = stringResource(KMR.strings.pref_ai_translate_endpoint),
+                    enabled = enabled,
+                ),
+                Preference.PreferenceItem.EditTextPreference(
+                    preference = aiPref.token,
+                    title = stringResource(KMR.strings.pref_ai_translate_token),
+                    enabled = enabled,
+                ),
+            ),
+        )
+    }
+    // KMK <--
 }

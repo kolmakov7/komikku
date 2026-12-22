@@ -32,6 +32,8 @@ import tachiyomi.core.common.util.system.ImageUtil
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.decoder.ImageDecoder
 import tachiyomi.i18n.MR
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 import kotlin.math.max
 
 /**
@@ -181,6 +183,9 @@ class PagerPageHolder(
         val streamFn2 = extraPage?.stream
 
         try {
+            // KMK -->
+            var aiBytes: ByteArray? = null
+            // KMK <--
             val (source, isAnimated, background) = withIOContext {
                 streamFn().buffered(16).use { source ->
                     // SY -->
@@ -190,7 +195,8 @@ class PagerPageHolder(
                     } else {
                         null
                     }.use { source2 ->
-                        val itemSource = if (viewer.config.dualPageSplit) {
+                        // KMK -->
+                        var itemSource: BufferedSource = if (viewer.config.dualPageSplit) {
                             process(item.first, Buffer().readFrom(source))
                         } else {
                             mergePages(Buffer().readFrom(source), source2?.let { Buffer().readFrom(it) })
@@ -202,10 +208,29 @@ class PagerPageHolder(
                         } else {
                             null
                         }
+                        // KMK -->
+                        if (!isAnimated && Injekt.get<eu.kanade.domain.ai.AiTranslatePreferences>().enabled.get()) {
+                            val bytes = itemSource.readByteArray()
+                            itemSource = Buffer().write(bytes)
+                            aiBytes = bytes
+                        }
+                        // KMK <--
                         Triple(itemSource, isAnimated, background)
                     }
                 }
             }
+            // KMK -->
+            if (aiBytes != null) {
+                scope.launch {
+                    val regions = withIOContext {
+                        Injekt.get<eu.kanade.domain.ai.AiTranslateClient>().translatePage(aiBytes)
+                    }
+                    withUIContext {
+                        if (isAttachedToWindow && regions.isNotEmpty()) setTranslationRegions(regions)
+                    }
+                }
+            }
+            // KMK <--
             withUIContext {
                 setImage(
                     source,

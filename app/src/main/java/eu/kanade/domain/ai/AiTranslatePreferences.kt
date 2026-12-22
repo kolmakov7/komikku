@@ -1,0 +1,22 @@
+package eu.kanade.domain.ai
+
+import tachiyomi.core.common.preference.Preference
+import tachiyomi.core.common.preference.PreferenceStore
+
+// KMK -->
+class AiTranslatePreferences(
+    preferenceStore: PreferenceStore,
+) {
+    val enabled: Preference<Boolean> = preferenceStore.getBoolean("kmk_ai_translate_enabled", false)
+    val endpoint: Preference<String> = preferenceStore.getString("kmk_ai_translate_endpoint", "https://ext.ooosh.ru/ai-translate")
+    val token: Preference<String> = preferenceStore.getString("kmk_ai_translate_token", "")
+    val sourceLang: Preference<String> = preferenceStore.getString("kmk_ai_translate_source_lang", "ja")
+    val targetLang: Preference<String> = preferenceStore.getString("kmk_ai_translate_target_lang", "ru")
+
+    companion object {
+        // ISO 639-1 codes accepted by the translate server (tools/ai-translate).
+        val sourceLanguages = listOf("ja" to "Japanese", "en" to "English", "ko" to "Korean", "zh-Hans" to "Chinese (Simplified)", "fr" to "French", "de" to "German", "es" to "Spanish")
+        val targetLanguages = listOf("ru" to "Russian", "en" to "English", "ja" to "Japanese", "ko" to "Korean", "de" to "German", "fr" to "French", "es" to "Spanish", "zh-Hans" to "Chinese (Simplified)")
+    }
+}
+// KMK <--

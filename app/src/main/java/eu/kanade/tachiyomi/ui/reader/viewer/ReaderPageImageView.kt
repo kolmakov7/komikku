@@ -70,6 +70,47 @@ open class ReaderPageImageView @JvmOverloads constructor(
 
     private var config: Config? = null
 
+    // KMK -->
+    private var translationOverlay: TranslationOverlayView? = null
+    private var translationRegions: List<eu.kanade.domain.ai.TranslatedRegion> = emptyList()
+
+    fun setTranslationRegions(regions: List<eu.kanade.domain.ai.TranslatedRegion>) {
+        translationRegions = regions
+        if (regions.isEmpty()) {
+            translationOverlay?.clear()
+            return
+        }
+        if (translationOverlay == null) {
+            translationOverlay = TranslationOverlayView(context).apply {
+                setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            }
+            addView(translationOverlay, MATCH_PARENT, MATCH_PARENT)
+        }
+        refreshTranslationOverlay()
+    }
+
+    fun clearTranslationRegions() {
+        translationRegions = emptyList()
+        translationOverlay?.clear()
+    }
+
+    private fun refreshTranslationOverlay() {
+        val overlay = translationOverlay ?: return
+        val view = pageView as? SubsamplingScaleImageView ?: return
+        if (!view.isReady) return
+        val center = view.center ?: return
+        overlay.setRegions(
+            translationRegions,
+            RectF(
+                center.x - view.sWidth * view.scale / 2f,
+                center.y - view.sHeight * view.scale / 2f,
+                center.x + view.sWidth * view.scale / 2f,
+                center.y + view.sHeight * view.scale / 2f,
+            ),
+        )
+    }
+    // KMK <--
+
     var onImageLoaded: (() -> Unit)? = null
     var onImageLoadError: ((Throwable?) -> Unit)? = null
     var onScaleChanged: ((newScale: Float) -> Unit)? = null
@@ -154,6 +195,9 @@ open class ReaderPageImageView @JvmOverloads constructor(
     }
 
     fun setImage(drawable: Drawable, config: Config) {
+        // KMK -->
+        clearTranslationRegions()
+        // KMK <--
         this.config = config
         if (drawable is Animatable) {
             prepareAnimatedImageView()
@@ -165,6 +209,9 @@ open class ReaderPageImageView @JvmOverloads constructor(
     }
 
     fun setImage(source: BufferedSource, isAnimated: Boolean, config: Config) {
+        // KMK -->
+        clearTranslationRegions()
+        // KMK <--
         this.config = config
         if (isAnimated) {
             prepareAnimatedImageView()
@@ -282,10 +329,15 @@ open class ReaderPageImageView @JvmOverloads constructor(
                 object : SubsamplingScaleImageView.OnStateChangedListener {
                     override fun onScaleChanged(newScale: Float, origin: Int) {
                         this@ReaderPageImageView.onScaleChanged(newScale)
+                        // KMK -->
+                        refreshTranslationOverlay()
+                        // KMK <--
                     }
 
                     override fun onCenterChanged(newCenter: PointF?, origin: Int) {
-                        // Not used
+                        // KMK -->
+                        refreshTranslationOverlay()
+                        // KMK <--
                     }
                 },
             )
@@ -331,6 +383,9 @@ open class ReaderPageImageView @JvmOverloads constructor(
                     setupZoom(config)
                     if (isVisibleOnScreen()) landscapeZoom(true)
                     this@ReaderPageImageView.onImageLoaded()
+                    // KMK -->
+                    refreshTranslationOverlay()
+                    // KMK <--
                 }
 
                 override fun onImageLoadError(e: Exception) {

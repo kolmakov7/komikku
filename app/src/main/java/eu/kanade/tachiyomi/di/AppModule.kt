@@ -169,6 +169,9 @@ class AppModule(val app: Application) : InjektModule {
         addSingletonFactory { CoverCache(app) }
 
         addSingletonFactory { NetworkHelper(app, get()) }
+        // KMK -->
+        addSingletonFactory { eu.kanade.domain.ai.AiTranslateClient(get()) }
+        // KMK <--
         addSingletonFactory { JavaScriptEngine(app) }
 
         addSingletonFactory<SourceManager> { AndroidSourceManager(app, get(), get()) }

@@ -1,0 +1,12 @@
+# Append inside /etc/nginx/conf.d/ext.location on the router (before/after location /):
+location /ai-translate/ {
+    proxy_pass http://192.168.137.25:8765/;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    client_max_body_size 20M;
+    proxy_read_timeout 300s;
+    proxy_send_timeout 300s;
+    proxy_buffering off;
+}

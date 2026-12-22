@@ -38,6 +38,14 @@
     <string name="scale_type_20_9">20:9</string>
     <string name="scale_type_4_3">4:3</string>
     <string name="scale_type_3_2">3:2</string>
+    <!-- AI translation -->
+    <string name="pref_ai_translate_category">AI translation</string>
+    <string name="pref_ai_translate_enabled">Translate pages with AI</string>
+    <string name="pref_ai_translate_enabled_summary">Send page images to the translation server and overlay translations</string>
+    <string name="pref_ai_translate_endpoint">Translation server</string>
+    <string name="pref_ai_translate_token">Translation server token</string>
+    <string name="pref_ai_translate_source_lang">Source language</string>
+    <string name="pref_ai_translate_target_lang">Target language</string>
     <!-- Preferences -->
       <!-- Appearance section -->
     <string name="pref_custom_theme_style">Custom theme style</string>

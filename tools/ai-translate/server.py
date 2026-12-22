@@ -70,7 +70,7 @@ def translate_text(text, source_lang, target_lang, model=TRANSLATE_MODEL):
     kwargs = {"source_lang_code": source_lang, "target_lang_code": target_lang}
     return "\n\n".join(
         chat(model, [{"role": "user", "content": chunk}], max_tokens=2048,
-             extra={"chat_template_kwargs": kwargs}) for chunk in chunk_text(text)
+             extra={"chat_template_kwargs": kwargs}).strip() for chunk in chunk_text(text)
     )
 
 

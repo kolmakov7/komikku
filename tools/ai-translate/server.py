@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""AI manga translation proxy for Komikku.
+
+Local llama-swap (OpenAI-compatible) pipeline, no external cloud:
+  page image -> OCR (qwen3-vl-8b) -> translation (translategemma:12b)
+  raw text   -> translation only
+
+Stdlib only. Run:  python3 server.py [--host 127.0.0.1] [--port 8765]
+Env: LLAMA_SWAP_URL (default http://127.0.0.1:8080/v1),
+     OCR_MODEL (qwen3-vl-8b), TRANSLATE_MODEL (translategemma:12b),
+     TRANSLATE_API_TOKEN (optional Bearer, empty = open),
+     TRANSLATE_CACHE_DIR (default ./cache, "" disables).
+"""
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+LLAMA_URL = os.environ.get("LLAMA_SWAP_URL", "http://127.0.0.1:8080/v1").rstrip("/")
+OCR_MODEL = os.environ.get("OCR_MODEL", "qwen3-vl-8b")
+TRANSLATE_MODEL = os.environ.get("TRANSLATE_MODEL", "translategemma:12b")
+API_TOKEN = os.environ.get("TRANSLATE_API_TOKEN", "")
+CACHE_DIR = Path(os.environ.get("TRANSLATE_CACHE_DIR", "./cache")) if os.environ.get("TRANSLATE_CACHE_DIR", "./cache") else None
+CHUNK_CHARS = 1500
+SENTENCE_RE = re.compile(r"(?<=[.!?。！？\n])\s+")
+OCR_PROMPT = "Transcribe all text in this manga page exactly, preserving line order. Output only the transcribed text."
+
+
+def chat(model, messages, max_tokens=1024, extra=None):
+    body = {"model": model, "messages": messages, "temperature": 0, "max_tokens": max_tokens}
+    if extra:
+        body.update(extra)
+    req = urllib.request.Request(
+        f"{LLAMA_URL}/chat/completions",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            return json.load(resp)["choices"][0]["message"]["content"]
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"llama-swap {e.code}: {e.read()[:300].decode('utf-8', 'replace')}") from e
+
+
+def chunk_text(text, limit=CHUNK_CHARS):
+    chunks, current = [], ""
+    for piece in SENTENCE_RE.split(text.strip()):
+        if not piece:
+            continue
+        if len(current) + len(piece) + 1 > limit and current:
+            chunks.append(current)
+            current = piece
+        else:
+            current = f"{current} {piece}".strip() if current else piece
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def translate_text(text, source_lang, target_lang, model=TRANSLATE_MODEL):
+    if not text.strip():
+        return ""
+    kwargs = {"source_lang_code": source_lang, "target_lang_code": target_lang}
+    return "\n\n".join(
+        chat(model, [{"role": "user", "content": chunk}], max_tokens=2048,
+             extra={"chat_template_kwargs": kwargs}) for chunk in chunk_text(text)
+    )
+
+
+def ocr_page(image_b64, model=OCR_MODEL):
+    return chat(model, [{"role": "user", "content": [
+        {"type": "text", "text": OCR_PROMPT},
+        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_b64}"}},
+    ]}], max_tokens=1024)
+
+
+def cache_get(key):
+    if not CACHE_DIR:
+        return None
+    try:
+        return json.loads((CACHE_DIR / f"{hashlib.sha256(key.encode()).hexdigest()}.json").read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+
+
+def cache_put(key, value):
+    if not CACHE_DIR:
+        return
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    (CACHE_DIR / f"{hashlib.sha256(key.encode()).hexdigest()}.json").write_text(json.dumps(value, ensure_ascii=False))
+
+
+def translate_page(image_b64, source_lang, target_lang):
+    key = f"page|{OCR_MODEL}|{TRANSLATE_MODEL}|{source_lang}|{target_lang}|{image_b64}"
+    if (hit := cache_get(key)) is not None:
+        return {**hit, "cached": True}
+    source_text = ocr_page(image_b64)
+    result = {"source_text": source_text,
+              "translated_text": translate_text(source_text, source_lang, target_lang)}
+    cache_put(key, result)
+    return {**result, "cached": False}
+
+
+def translate_text_api(text, source_lang, target_lang):
+    key = f"text|{TRANSLATE_MODEL}|{source_lang}|{target_lang}|{text}"
+    if (hit := cache_get(key)) is not None:
+        return {"translated_text": hit, "cached": True}
+    result = translate_text(text, source_lang, target_lang)
+    cache_put(key, result)
+    return {"translated_text": result, "cached": False}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, code, obj):
+        data = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _authed(self):
+        return not API_TOKEN or self.headers.get("Authorization") == f"Bearer {API_TOKEN}"
+
+    def do_GET(self):
+        if self.path == "/health":
+            self._send(200, {"status": "ok", "llama_url": LLAMA_URL, "ocr_model": OCR_MODEL, "translate_model": TRANSLATE_MODEL})
+        elif self.path == "/v1/languages":
+            self._send(200, {"source_langs": ["ja", "en", "ko", "zh-Hans", "zh-Hant", "fr", "de", "es"],
+                             "target_langs": ["ru", "en", "ja", "ko", "de", "fr", "es", "zh-Hans", "zh-Hant"],
+                             "note": "ISO 639-1 codes; translategemma supports ~55 languages."})
+        else:
+            self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not self._authed():
+            return self._send(401, {"error": "unauthorized"})
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            source, target = body["source_lang"], body["target_lang"]
+            if self.path == "/v1/translate/text":
+                self._send(200, translate_text_api(body["text"], source, target))
+            elif self.path == "/v1/translate/page":
+                b64 = body.get("image_base64") or base64.b64encode(body["image"]).decode()
+                if not b64:
+                    return self._send(400, {"error": "image_base64 required"})
+                self._send(200, translate_page(b64, source, target))
+            else:
+                self._send(404, {"error": "not found"})
+        except KeyError as e:
+            self._send(400, {"error": f"missing field: {e}"})
+        except Exception as e:  # upstream/network errors surface to the client
+            self._send(502, {"error": str(e)})
+
+    def log_message(self, *args):
+        sys.stderr.write("%s - %s\n" % (self.address_string(), args[0] % args[1:] if len(args) > 1 else args[0]))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8765)
+    a = ap.parse_args()
+    print(f"ai-translate on http://{a.host}:{a.port} -> {LLAMA_URL} (ocr={OCR_MODEL}, translate={TRANSLATE_MODEL})")
+    ThreadingHTTPServer((a.host, a.port), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

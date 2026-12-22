@@ -23,7 +23,7 @@ python3 server.py --host 127.0.0.1 --port 8765
 - `POST /v1/translate/text` `{text, source_lang, target_lang}`
   → `{translated_text, cached}`
 - `POST /v1/translate/page` `{image_base64, source_lang, target_lang}`
-  → `{source_text, translated_text, cached}`
+  → `{source_text, translated_text, cached}`; with `"regions": true` → `{regions: [{text, translated_text, bbox:[x_min,y_min,x_max,y_max] (0..1000)}], cached}` for overlay rendering in the app.
 
 Expose on `*.ooosh.ru` only behind auth (see `TRANSLATE_API_TOKEN`) —
 the server must not be public without it. Next step: Komikku client

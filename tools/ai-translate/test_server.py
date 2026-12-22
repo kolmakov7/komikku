@@ -32,5 +32,16 @@ class TestTranslateTextWithStub(unittest.TestCase):
         self.assertEqual(seen[0][2], {"chat_template_kwargs": {"source_lang_code": "en", "target_lang_code": "ru"}})
 
 
+class TestOcrRegions(unittest.TestCase):
+    def test_parses_bbox_and_bbox_2d(self):
+        orig = server.chat
+        server.chat = lambda *a, **k: ('{"regions":[{"text":"Hi","bbox_2d":[1,2,3,4]},'
+                                       '{"text":"bad","bbox":[1,2]}]}')
+        try:
+            self.assertEqual(server.ocr_regions("AAAA"), [{"text": "Hi", "bbox": [1, 2, 3, 4]}])
+        finally:
+            server.chat = orig
+
+
 if __name__ == "__main__":
     unittest.main()

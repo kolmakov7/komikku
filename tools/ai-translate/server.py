@@ -74,6 +74,24 @@ def translate_text(text, source_lang, target_lang, model=TRANSLATE_MODEL):
     )
 
 
+def ocr_regions(image_b64, model=OCR_MODEL):
+    """Text regions with bbox [x_min, y_min, x_max, y_max] in 0..1000 coords."""
+    prompt = ('Find all text regions in this manga page. Reply ONLY with JSON: '
+              '{"regions":[{"text":"...","bbox":[x_min,y_min,x_max,y_max]}]}. '
+              'Coordinates are integers 0-1000 relative to image width/height.')
+    raw = chat(model, [{"role": "user", "content": [
+        {"type": "text", "text": prompt},
+        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_b64}"}},
+    ]}], max_tokens=1024)
+    start, end = raw.find("{"), raw.rfind("}") + 1
+    out = []
+    for r in json.loads(raw[start:end]).get("regions", []):
+        bbox = [int(v) for v in r.get("bbox") or r.get("bbox_2d") or []]
+        if r.get("text") and len(bbox) == 4:
+            out.append({"text": r["text"], "bbox": bbox})
+    return out
+
+
 def ocr_page(image_b64, model=OCR_MODEL):
     return chat(model, [{"role": "user", "content": [
         {"type": "text", "text": OCR_PROMPT},
@@ -97,13 +115,18 @@ def cache_put(key, value):
     (CACHE_DIR / f"{hashlib.sha256(key.encode()).hexdigest()}.json").write_text(json.dumps(value, ensure_ascii=False))
 
 
-def translate_page(image_b64, source_lang, target_lang):
-    key = f"page|{OCR_MODEL}|{TRANSLATE_MODEL}|{source_lang}|{target_lang}|{image_b64}"
+def translate_page(image_b64, source_lang, target_lang, regions=False):
+    key = f"page|{OCR_MODEL}|{TRANSLATE_MODEL}|{source_lang}|{target_lang}|{image_b64}|regions={regions}"
     if (hit := cache_get(key)) is not None:
         return {**hit, "cached": True}
-    source_text = ocr_page(image_b64)
-    result = {"source_text": source_text,
-              "translated_text": translate_text(source_text, source_lang, target_lang)}
+    if regions:
+        result = {"regions": [
+            {**r, "translated_text": translate_text(r["text"], source_lang, target_lang)}
+            for r in ocr_regions(image_b64)]}
+    else:
+        source_text = ocr_page(image_b64)
+        result = {"source_text": source_text,
+                  "translated_text": translate_text(source_text, source_lang, target_lang)}
     cache_put(key, result)
     return {**result, "cached": False}
 
@@ -151,7 +174,7 @@ class Handler(BaseHTTPRequestHandler):
                 b64 = body.get("image_base64") or base64.b64encode(body["image"]).decode()
                 if not b64:
                     return self._send(400, {"error": "image_base64 required"})
-                self._send(200, translate_page(b64, source, target))
+                self._send(200, translate_page(b64, source, target, regions=bool(body.get("regions"))))
             else:
                 self._send(404, {"error": "not found"})
         except KeyError as e:

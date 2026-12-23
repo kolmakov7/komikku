@@ -48,6 +48,7 @@
     <string name="pref_ai_translate_target_lang">Target language</string>
     <string name="pref_ai_translate_loading">AI translation: page sent, waiting for the server…</string>
     <string name="pref_ai_translate_failed">AI translation failed for this page</string>
+    <string name="pref_ai_translate_status">AI: %1$d 🦜</string>
     <string name="pref_ai_translate_prefetch">Prefetch translations</string>
     <string name="pref_ai_translate_prefetch_summary">Translate upcoming pages in the background</string>
     <string name="pref_ai_translate_prefetch_off">Off</string>

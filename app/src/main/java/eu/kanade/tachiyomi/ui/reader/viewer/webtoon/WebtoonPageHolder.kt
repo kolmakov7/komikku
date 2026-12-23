@@ -102,6 +102,12 @@ class WebtoonPageHolder(
      * Binds the given [page] with this view holder, subscribing to its state.
      */
     fun bind(page: ReaderPage) {
+        // KMK -->
+        if (this.page === page && loadJob?.isActive == true) {
+            refreshLayoutParams()
+            return
+        }
+        // KMK <--
         this.page = page
         // KMK -->
         translationJob?.cancel()
@@ -243,28 +249,18 @@ class WebtoonPageHolder(
                 removeErrorLayout()
                 // KMK -->
                 if (aiBytes != null) {
-                    android.widget.Toast.makeText(
-                        context,
-                        context.stringResource(tachiyomi.i18n.kmk.KMR.strings.pref_ai_translate_loading),
-                        android.widget.Toast.LENGTH_SHORT,
-                    ).show()
                     translationJob?.cancel()
                     val manga = viewer.activity.viewModel.manga
                     val translateContext = eu.kanade.domain.ai.aiTranslateContext(bindingPage, manga?.id, manga?.title)
+                    val client = Injekt.get<eu.kanade.domain.ai.AiTranslateClient>()
                     translationJob = scope.launch {
                         val regions = withIOContext {
-                            Injekt.get<eu.kanade.domain.ai.AiTranslateClient>().translatePage(aiBytes, translateContext)
+                            client.translatePage(aiBytes, translateContext)
                         }
                         withUIContext {
                             if (page !== bindingPage) return@withUIContext
                             if (regions.isNotEmpty()) {
                                 frame.setTranslationRegions(regions)
-                            } else {
-                                android.widget.Toast.makeText(
-                                    context,
-                                    context.stringResource(tachiyomi.i18n.kmk.KMR.strings.pref_ai_translate_failed),
-                                    android.widget.Toast.LENGTH_SHORT,
-                                ).show()
                             }
                         }
                     }

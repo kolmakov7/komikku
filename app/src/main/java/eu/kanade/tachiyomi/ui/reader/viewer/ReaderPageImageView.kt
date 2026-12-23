@@ -85,6 +85,8 @@ open class ReaderPageImageView @JvmOverloads constructor(
             addView(translationOverlay, MATCH_PARENT, MATCH_PARENT)
         }
         translationOverlay?.setRegions(regions)
+        translationOverlay?.bringToFront()
+        translationOverlay?.requestLayout()
         refreshTranslationOverlay()
         translationOverlay?.post { refreshTranslationOverlay() }
     }

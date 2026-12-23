@@ -476,10 +476,10 @@ def group_ocr_lines(lines):
             gx1, gx2 = group["x1"], group["x2"]
             overlap = min(gx2, line["x2"]) - max(gx1, line["x1"])
             min_width = min(gx2 - gx1, line["x2"] - line["x1"])
-            if overlap <= 0.25 * max(1.0, min_width):
+            if overlap <= 0.15 * max(1.0, min_width):
                 continue
             v_gap = line["y1"] - group["y2"]
-            if v_gap <= 1.35 * max(group["last_h"], line["h"]) and v_gap >= -0.9 * line["h"]:
+            if v_gap <= 2.6 * max(group["last_h"], line["h"]) and v_gap >= -1.6 * max(group["last_h"], line["h"]):
                 group["text"] = group["text"] + " " + line["text"]
                 group["x1"] = min(group["x1"], line["x1"])
                 group["x2"] = max(group["x2"], line["x2"])
@@ -575,7 +575,7 @@ def rapid_ocr_lines(image_b64):
     return groups
 
 
-WATERMARK_RE = re.compile(r"hivetoon|1stkissmanga|kaynscan|smanqa|toonily|discord|invite you to join|translations?\s*credits?\s*goes?|https?://|www\.", re.IGNORECASE)
+WATERMARK_RE = re.compile(r"hivetoon|1stkissmanga|kaynscan|smanqa|toonily|discord|invite you to join|translations?\s*credits?\s*goes?|ko-fi|kofi|patreon|shadoman|support me on|https?://|www\.", re.IGNORECASE)
 
 
 def is_useful_region(text):
@@ -779,7 +779,7 @@ def translate_page_locked(
 ):
     glossary = glossary or DEFAULT_GLOSSARY
     key = (
-        f"page8|{OCR_MODEL}|{TRANSLATE_MODEL}|{source_lang}|{target_lang}|{glossary}|"
+        f"page10|{OCR_MODEL}|{TRANSLATE_MODEL}|{source_lang}|{target_lang}|{glossary}|"
         f"{series_id or ''}|{image_b64}|regions={regions}"
     )
     if (hit := cache_get(key)) is not None:

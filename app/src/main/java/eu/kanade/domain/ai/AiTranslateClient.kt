@@ -73,6 +73,11 @@ class AiTranslateClient(
     private val cache = ConcurrentHashMap<String, List<TranslatedRegion>>()
     private val inFlight = ConcurrentHashMap<String, CompletableDeferred<List<TranslatedRegion>>>()
 
+    fun isCachedOrInFlight(imageBytes: ByteArray, context: AiTranslateContext? = null): Boolean {
+        val key = cacheKey(imageBytes, context)
+        return cache.containsKey(key) || inFlight.containsKey(key)
+    }
+
     suspend fun translatePage(
         imageBytes: ByteArray,
         context: AiTranslateContext? = null,
@@ -81,17 +86,18 @@ class AiTranslateClient(
         cache[key]?.let { return it }
         val deferred = CompletableDeferred<List<TranslatedRegion>>()
         inFlight.putIfAbsent(key, deferred)?.let { return it.await() }
+        val statusId = AiTranslateStatus.enqueue(imageBytes)
         var regions: List<TranslatedRegion> = emptyList()
         try {
+            AiTranslateStatus.start(statusId)
             regions = fetchPage(imageBytes, context)
             cache[key] = regions
         } catch (e: CancellationException) {
-            deferred.complete(emptyList())
-            inFlight.remove(key)
             throw e
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e)
         } finally {
+            AiTranslateStatus.finish(statusId)
             inFlight.remove(key)
             deferred.complete(regions)
         }

@@ -27,7 +27,7 @@ object AiTranslatePrefetcher {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var job: Job? = null
 
-    fun onPageSelected(page: ReaderPage) {
+    fun onPageSelected(page: ReaderPage, mangaId: Long? = null, mangaTitle: String? = null) {
         job?.cancel()
         val preferences = Injekt.get<AiTranslatePreferences>()
         if (!preferences.enabled.get()) return
@@ -54,7 +54,8 @@ object AiTranslatePrefetcher {
                     target.stream?.invoke()?.use { it.readBytes() }
                 }.getOrNull() ?: continue
                 if (bytes.isEmpty()) continue
-                runCatching { client.translatePage(bytes) }
+                val context = aiTranslateContext(target, mangaId, mangaTitle)
+                runCatching { client.translatePage(bytes, context) }
                     .onFailure { logcat(LogPriority.WARN, it) { "AI prefetch failed for page ${target.number}" } }
             }
         }

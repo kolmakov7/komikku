@@ -249,9 +249,11 @@ class WebtoonPageHolder(
                         android.widget.Toast.LENGTH_SHORT,
                     ).show()
                     translationJob?.cancel()
+                    val manga = viewer.activity.viewModel.manga
+                    val translateContext = eu.kanade.domain.ai.aiTranslateContext(bindingPage, manga?.id, manga?.title)
                     translationJob = scope.launch {
                         val regions = withIOContext {
-                            Injekt.get<eu.kanade.domain.ai.AiTranslateClient>().translatePage(aiBytes)
+                            Injekt.get<eu.kanade.domain.ai.AiTranslateClient>().translatePage(aiBytes, translateContext)
                         }
                         withUIContext {
                             if (page !== bindingPage) return@withUIContext

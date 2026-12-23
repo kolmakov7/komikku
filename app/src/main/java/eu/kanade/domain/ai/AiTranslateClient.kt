@@ -25,13 +25,28 @@ data class TranslatedRegion(
     val bbox: List<Int>,
 )
 
+// KMK -->
+data class AiTranslateContext(
+    val seriesId: String,
+    val chapterId: Long?,
+    val pageIndex: Int?,
+    val seriesTitle: String?,
+    val chapterName: String?,
+)
+
 @Serializable
 private data class PageRequest(
     val image_base64: String,
     val source_lang: String,
     val target_lang: String,
     val regions: Boolean = true,
+    val series_id: String? = null,
+    val chapter_id: Long? = null,
+    val page_index: Int? = null,
+    val series_title: String? = null,
+    val chapter_name: String? = null,
 )
+// KMK <--
 
 @Serializable
 private data class RegionJson(val text: String, val translated_text: String, val bbox: List<Int>)
@@ -58,14 +73,17 @@ class AiTranslateClient(
     private val cache = ConcurrentHashMap<String, List<TranslatedRegion>>()
     private val inFlight = ConcurrentHashMap<String, CompletableDeferred<List<TranslatedRegion>>>()
 
-    suspend fun translatePage(imageBytes: ByteArray): List<TranslatedRegion> {
-        val key = cacheKey(imageBytes)
+    suspend fun translatePage(
+        imageBytes: ByteArray,
+        context: AiTranslateContext? = null,
+    ): List<TranslatedRegion> {
+        val key = cacheKey(imageBytes, context)
         cache[key]?.let { return it }
         val deferred = CompletableDeferred<List<TranslatedRegion>>()
         inFlight.putIfAbsent(key, deferred)?.let { return it.await() }
         var regions: List<TranslatedRegion> = emptyList()
         try {
-            regions = fetchPage(imageBytes)
+            regions = fetchPage(imageBytes, context)
             cache[key] = regions
         } catch (e: CancellationException) {
             deferred.complete(emptyList())
@@ -80,7 +98,7 @@ class AiTranslateClient(
         return regions
     }
 
-    private fun fetchPage(imageBytes: ByteArray): List<TranslatedRegion> {
+    private fun fetchPage(imageBytes: ByteArray, context: AiTranslateContext?): List<TranslatedRegion> {
         val endpoint = preferences.endpoint.get().trimEnd('/')
         val request = Request.Builder()
             .url("$endpoint/v1/translate/page")
@@ -94,6 +112,11 @@ class AiTranslateClient(
                         image_base64 = Base64.encodeToString(imageBytes, Base64.NO_WRAP),
                         source_lang = preferences.sourceLang.get(),
                         target_lang = preferences.targetLang.get(),
+                        series_id = context?.seriesId,
+                        chapter_id = context?.chapterId,
+                        page_index = context?.pageIndex,
+                        series_title = context?.seriesTitle,
+                        chapter_name = context?.chapterName,
                     ),
                 ).toRequestBody("application/json".toMediaType()),
             )
@@ -108,8 +131,10 @@ class AiTranslateClient(
             .map { TranslatedRegion(it.text, it.translated_text, it.bbox) }
     }
 
-    private fun cacheKey(imageBytes: ByteArray): String {
-        val prefix = "${preferences.endpoint.get()}|${preferences.sourceLang.get()}|${preferences.targetLang.get()}"
+    private fun cacheKey(imageBytes: ByteArray, context: AiTranslateContext?): String {
+        val contextKey = context?.let { "${it.seriesId}|${it.chapterId}|${it.pageIndex}" } ?: ""
+        val prefix = "${preferences.endpoint.get()}|${preferences.sourceLang.get()}|" +
+            "${preferences.targetLang.get()}|$contextKey"
         val digest = MessageDigest.getInstance("SHA-256")
             .digest(prefix.toByteArray() + imageBytes)
         return digest.joinToString("") { "%02x".format(it) }

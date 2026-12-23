@@ -76,6 +76,38 @@ class TestOcrRegions(unittest.TestCase):
         finally:
             server.chat = orig
 
+class TestProfile(unittest.TestCase):
+    def test_merge_and_context(self):
+        import tempfile
+        from pathlib import Path
+        orig = server.PROFILES_DIR
+        with tempfile.TemporaryDirectory() as d:
+            server.PROFILES_DIR = Path(d)
+            try:
+                profile = server.load_profile("s1")
+                analysis = {
+                    "page_summary": "Герой говорит о компании.",
+                    "glossary": {"Fantasy": "компания Fantasy"},
+                    "characters": [{"name": "Jin Dojun", "gender": "male", "role": "сын", "speech": "на вы"}],
+                    "speakers": ["Jin Dojun"],
+                }
+                server.merge_profile("s1", profile, analysis, 0)
+                loaded = server.load_profile("s1")
+                self.assertEqual(loaded["glossary"]["Fantasy"], "компания Fantasy")
+                self.assertEqual(loaded["characters"][0]["gender"], "male")
+                ctx = server.format_profile_context(loaded, 1)
+                self.assertIn("Fantasy", ctx)
+                self.assertIn("Jin Dojun", ctx)
+                self.assertIn("Герой говорит", ctx)
+                # own page summary must not be included as previous context
+                self.assertNotIn("Герой говорит", server.format_profile_context(loaded, 0))
+            finally:
+                server.PROFILES_DIR = orig
+
+    def test_speakers_normalization(self):
+        self.assertEqual(server.normalized_speakers({"speakers": ["A", None, "unknown"]}, 3), ["A", None, None])
+        self.assertIsNone(server.normalized_speakers({"speakers": ["A"]}, 3))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -264,7 +264,8 @@ class WebtoonViewer(
         logcat { "onPageSelected: ${page.number}/${pages.size}" }
         activity.onPageSelected(page)
         // KMK -->
-        eu.kanade.domain.ai.AiTranslatePrefetcher.onPageSelected(page)
+        val manga = activity.viewModel.manga
+        eu.kanade.domain.ai.AiTranslatePrefetcher.onPageSelected(page, manga?.id, manga?.title)
         // KMK <--
 
         // Preload next chapter once we're within the last 5 pages of the current chapter

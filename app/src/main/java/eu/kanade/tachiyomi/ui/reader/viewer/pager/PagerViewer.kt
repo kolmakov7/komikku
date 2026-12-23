@@ -250,7 +250,8 @@ abstract class PagerViewer(
         logcat { "onReaderPageSelected: ${page.number}/${pages.size}" }
         activity.onPageSelected(page, hasExtraPage)
         // KMK -->
-        eu.kanade.domain.ai.AiTranslatePrefetcher.onPageSelected(page)
+        val manga = activity.viewModel.manga
+        eu.kanade.domain.ai.AiTranslatePrefetcher.onPageSelected(page, manga?.id, manga?.title)
         // KMK <--
 
         // Notify holder of page change

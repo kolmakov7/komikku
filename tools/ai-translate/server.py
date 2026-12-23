@@ -38,6 +38,11 @@ DEBUG_DIR = Path(os.environ["TRANSLATE_DEBUG_DIR"]) if os.environ.get("TRANSLATE
 DEFAULT_GLOSSARY = os.environ.get("TRANSLATE_GLOSSARY", "")
 VISION_REFINE = os.environ.get("VISION_REFINE", "1") == "1"
 VISION_BATCH = 16
+PROFILES_DIR = Path(os.path.expanduser(os.environ.get("TRANSLATE_PROFILES_DIR", "~/ai-translate/profiles")))
+PROFILE_MAX_CHARACTERS = 40
+PROFILE_MAX_GLOSSARY = 120
+PROFILE_MAX_SUMMARIES = 200
+PROFILE_SUMMARY_WINDOW = 6
 CHUNK_CHARS = 1500
 SENTENCE_RE = re.compile(r"(?<=[.!?。！？\n])\s+")
 OCR_PROMPT = "Transcribe all text in this manga page exactly, preserving line order. Output only the transcribed text."
@@ -135,7 +140,225 @@ def translate_text(text, source_lang, target_lang, model=None, glossary=None):
     ).strip()
 
 
-def translate_regions(regions, source_lang, target_lang, glossary=None):
+_PROFILE_LOCKS = {}
+_PROFILE_LOCKS_GUARD = threading.Lock()
+
+
+def _profile_lock(series_id):
+    with _PROFILE_LOCKS_GUARD:
+        return _PROFILE_LOCKS.setdefault(str(series_id), threading.Lock())
+
+
+def profile_path(series_id):
+    name = hashlib.sha256(str(series_id).encode()).hexdigest()[:24] + ".json"
+    return PROFILES_DIR / name
+
+
+def load_profile(series_id):
+    profile = {"series_id": str(series_id), "glossary": {}, "characters": [], "page_summaries": {}}
+    if not PROFILES_DIR:
+        return profile
+    try:
+        data = json.loads(profile_path(series_id).read_text())
+        if isinstance(data, dict):
+            profile["glossary"] = dict(data.get("glossary") or {})
+            profile["characters"] = list(data.get("characters") or [])
+            profile["page_summaries"] = dict(data.get("page_summaries") or {})
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        pass
+    return profile
+
+
+def save_profile(series_id, profile):
+    if not PROFILES_DIR:
+        return
+    try:
+        PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+        profile_path(series_id).write_text(json.dumps(profile, ensure_ascii=False, indent=2))
+    except OSError as e:
+        sys.stderr.write(f"profile save failed: {e}\n")
+
+
+def _normalize_gender(value):
+    v = str(value or "").strip().lower()
+    if v in ("male", "m", "муж", "мужской"):
+        return "male"
+    if v in ("female", "f", "жен", "женский"):
+        return "female"
+    return "unknown"
+
+
+def format_profile_context(profile, page_index=None):
+    if not profile:
+        return ""
+    parts = []
+    glossary = profile.get("glossary") or {}
+    if glossary:
+        items = [f"{k} — {v}" for k, v in list(glossary.items())[:PROFILE_MAX_GLOSSARY]]
+        parts.append("Глоссарий серии (сохраняй эти написания): " + "; ".join(items))
+    chars = profile.get("characters") or []
+    if chars:
+        citems = []
+        for c in chars[:PROFILE_MAX_CHARACTERS]:
+            if not isinstance(c, dict):
+                continue
+            name = str(c.get("name") or "").strip()
+            if not name:
+                continue
+            bits = []
+            gender = _normalize_gender(c.get("gender"))
+            if gender == "male":
+                bits.append("муж.")
+            elif gender == "female":
+                bits.append("жен.")
+            role = str(c.get("role") or "").strip()
+            if role:
+                bits.append(role)
+            speech = str(c.get("speech") or "").strip()
+            if speech:
+                bits.append("речь: " + speech)
+            citems.append(name + (" — " + ", ".join(bits) if bits else ""))
+        if citems:
+            parts.append("Персонажи: " + "; ".join(citems))
+    summaries = profile.get("page_summaries") or {}
+    prev = []
+    for k, v in summaries.items():
+        try:
+            idx = int(k)
+        except (TypeError, ValueError):
+            continue
+        if page_index is not None and idx >= page_index:
+            continue
+        prev.append((idx, str(v)))
+    prev.sort()
+    prev = prev[-PROFILE_SUMMARY_WINDOW:]
+    if prev:
+        parts.append("Содержание предыдущих страниц: " + " ".join(text for _, text in prev))
+    return "\n".join(parts)
+
+
+def analyze_page_profile(series_id, groups, page_index, profile, series_title=None, chapter_name=None):
+    """Extract page summary, speakers, new characters and glossary terms from OCR drafts."""
+    lines = [g["text"] for g in groups]
+    if not lines:
+        return {}
+    sys_prompt = (
+        "Ты — редактор перевода корейского вебтуна/манги. Проанализируй реплики страницы (в порядке чтения) "
+        "и верни СТРОГО JSON без пояснений: "
+        '{"page_summary":"1-2 предложения на русском о содержании страницы",'
+        '"speakers":[null или имя говорящего для каждой реплики по порядку],'
+        '"characters":[{"name":"...","gender":"male|female|unknown","role":"...","speech":"..."}],'
+        '"glossary":{"SourceTerm":"каноническое написание и/или краткое пояснение"}}. '
+        "Правила: не дублируй уже известные глоссарий и персонажей, добавляй только новых или уточняй пустые поля; "
+        "имена собственные и названия компаний/брендов/моделей сохраняй (компании/бренды — латиницей); "
+        "в glossary добавляй ТОЛЬКО имена собственные, компании, бренды, модели, ранги/должности и устойчивые термины — "
+        "НЕ добавляй обычные слова, фразы и целые реплики (если таких терминов на странице нет — glossary пустой); "
+        "speakers — имя персонажа или null, если непонятно; пол определяй по контексту/имени, иначе unknown; "
+        "speech — кратко: манера речи и обращение (например, «официально, на вы», «грубо, на ты»)."
+    )
+    user = {
+        "series_title": series_title or "",
+        "chapter_name": chapter_name or "",
+        "page_index": page_index,
+        "existing_glossary": profile.get("glossary") or {},
+        "existing_characters": profile.get("characters") or [],
+        "lines": lines,
+    }
+    messages = [{"role": "system", "content": sys_prompt},
+                {"role": "user", "content": json.dumps(user, ensure_ascii=False)}]
+    for _attempt in range(2):
+        raw = chat(
+            TRANSLATE_MODEL,
+            messages,
+            max_tokens=max(1024, 128 * len(lines) + 512),
+            extra={"response_format": {"type": "json_object"}},
+        )
+        start, end = raw.find("{"), raw.rfind("}") + 1
+        if start < 0 or end <= start:
+            continue
+        try:
+            data = json.loads(raw[start:end])
+            if isinstance(data, dict):
+                return data
+        except json.JSONDecodeError:
+            continue
+    return {}
+
+
+def merge_profile(series_id, profile, analysis, page_index):
+    changed = False
+    glossary = profile.setdefault("glossary", {})
+    if isinstance(analysis.get("glossary"), dict):
+        known = {str(k).lower() for k in glossary}
+        for k, v in analysis["glossary"].items():
+            ks, vs = str(k).strip(), str(v).strip()
+            if not ks or not vs or len(ks) > 80 or len(vs) > 200:
+                continue
+            if len(ks.split()) > 5 or "\n" in ks or ks.endswith((".", "!", "?")):
+                continue
+            if ks.lower() in known or len(glossary) >= PROFILE_MAX_GLOSSARY:
+                continue
+            glossary[ks] = vs
+            known.add(ks.lower())
+            changed = True
+    chars = profile.setdefault("characters", [])
+    by_name = {str(c.get("name", "")).lower(): c for c in chars if isinstance(c, dict)}
+    if isinstance(analysis.get("characters"), list):
+        for item in analysis["characters"]:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name or len(name) > 80:
+                continue
+            norm = {
+                "name": name,
+                "gender": _normalize_gender(item.get("gender")),
+                "role": str(item.get("role") or "").strip()[:200],
+                "speech": str(item.get("speech") or "").strip()[:200],
+            }
+            existing = by_name.get(name.lower())
+            if existing is not None:
+                for field in ("gender", "role", "speech"):
+                    if field == "gender":
+                        if _normalize_gender(existing.get("gender")) == "unknown" and norm["gender"] != "unknown":
+                            existing["gender"] = norm["gender"]
+                            changed = True
+                    elif not existing.get(field) and norm[field]:
+                        existing[field] = norm[field]
+                        changed = True
+            elif len(chars) < PROFILE_MAX_CHARACTERS:
+                chars.append(norm)
+                by_name[name.lower()] = norm
+                changed = True
+    summary = analysis.get("page_summary")
+    if page_index is not None and isinstance(summary, str) and summary.strip():
+        summaries = profile.setdefault("page_summaries", {})
+        summaries[str(page_index)] = summary.strip()[:600]
+        if len(summaries) > PROFILE_MAX_SUMMARIES:
+            keys = sorted(summaries, key=lambda x: int(x) if str(x).isdigit() else 0)
+            for old_key in keys[:-PROFILE_MAX_SUMMARIES]:
+                del summaries[old_key]
+        changed = True
+    if changed:
+        profile["updated_at"] = time.time()
+        save_profile(series_id, profile)
+    return profile
+
+
+def normalized_speakers(analysis, count):
+    speakers = analysis.get("speakers") if isinstance(analysis, dict) else None
+    if not isinstance(speakers, list) or len(speakers) != count:
+        return None
+    out = []
+    for s in speakers:
+        if s is None or str(s).strip().lower() in ("", "null", "none", "unknown"):
+            out.append(None)
+        else:
+            out.append(str(s).strip())
+    return out
+
+
+def translate_regions(regions, source_lang, target_lang, glossary=None, profile_context="", speakers=None):
     """Translate all region texts in one context-aware request, preserving order."""
     if not regions:
         return []
@@ -143,17 +366,28 @@ def translate_regions(regions, source_lang, target_lang, glossary=None):
     model = TRANSLATE_MODEL
     if "translategemma" in model:
         return [translate_text(t, source_lang, target_lang, model, glossary) for t in texts]
-    system = system_prompt(source_lang, target_lang, glossary) + (
+    system = system_prompt(source_lang, target_lang, glossary)
+    if profile_context:
+        system += "\n\nКонтекст произведения:\n" + profile_context
+    system += (
         ' Ответ верни строго в JSON: {"translations":["...", ...]} — по одной строке перевода '
-        "на каждую строку из lines, в том же порядке."
+        "на каждую строку из lines, в том же порядке. Учитывай говорящего (speaker): род, тон и обращения."
     )
+    if speakers and len(speakers) == len(texts):
+        lines_payload = [
+            {"speaker": speakers[i], "text": text} if speakers[i] else text
+            for i, text in enumerate(texts)
+        ]
+    else:
+        lines_payload = texts
     raw = chat(
         model,
         [
             {"role": "system", "content": system},
-            {"role": "user", "content": json.dumps({"lines": texts}, ensure_ascii=False)},
+            {"role": "user", "content": json.dumps({"lines": lines_payload}, ensure_ascii=False)},
         ],
         max_tokens=max(1024, 256 * len(texts)),
+        extra={"response_format": {"type": "json_object"}},
     )
     try:
         start, end = raw.find("{"), raw.rfind("}") + 1
@@ -341,7 +575,7 @@ def rapid_ocr_lines(image_b64):
     return groups
 
 
-WATERMARK_RE = re.compile(r"hivetoon|1stkissmanga|discord\.gg|https?://|www\.", re.IGNORECASE)
+WATERMARK_RE = re.compile(r"hivetoon|1stkissmanga|kaynscan|smanqa|toonily|discord|invite you to join|translations?\s*credits?\s*goes?|https?://|www\.", re.IGNORECASE)
 
 
 def is_useful_region(text):
@@ -353,7 +587,16 @@ def is_useful_region(text):
     return True
 
 
-def refine_translate_regions(image_b64, groups, source_lang, target_lang, glossary=None):
+def refine_translate_regions(
+    image_b64,
+    groups,
+    source_lang,
+    target_lang,
+    glossary=None,
+    profile_context="",
+    speakers=None,
+    page_context="",
+):
     """Crop each OCR region and let the vision LLM re-read + translate it with page context."""
     import io
 
@@ -366,15 +609,23 @@ def refine_translate_regions(image_b64, groups, source_lang, target_lang, glossa
         " The attached images are speech/text regions from ONE manga page, in reading order (1..N). "
         "For each image, first read the stylized comic font carefully and fix any OCR mistakes in the "
         "draft, then translate it naturally into the target language using the whole page as context. "
+        "Use the series glossary, characters (gender, role, manner of speech), previous-page summary "
+        "and the speaker labels to choose correct gender forms, tone and forms of address. "
         "Company names, brands, product/model names and proper names must stay names (original Latin "
         'spelling or consistent transliteration). Reply ONLY with JSON: '
         '{"regions":[{"text":"correct source transcription","translated_text":"translation"}]} '
         "with exactly one item per image, in the same order."
     )
+    base_system = system_prompt(source_lang, target_lang, glossary)
+    if page_context:
+        base_system += "\n\n" + page_context
+    if profile_context:
+        base_system += "\n\nКонтекст произведения:\n" + profile_context
+    base_system += instruction
     results = []
     for offset in range(0, len(groups), VISION_BATCH):
         batch = groups[offset:offset + VISION_BATCH]
-        parts = [{"type": "text", "text": system_prompt(source_lang, target_lang, glossary) + instruction}]
+        parts = [{"type": "text", "text": base_system}]
         for i, g in enumerate(batch):
             x1, y1, x2, y2 = g["bbox"]
             px1, py1, px2, py2 = x1 / 1000 * width, y1 / 1000 * height, x2 / 1000 * width, y2 / 1000 * height
@@ -386,18 +637,34 @@ def refine_translate_regions(image_b64, groups, source_lang, target_lang, glossa
             ))
             buf = io.BytesIO()
             crop.save(buf, format="PNG")
-            parts.append({"type": "text", "text": f"[{offset + i + 1}] OCR draft: {g['text']}"})
+            speaker = speakers[offset + i] if speakers and offset + i < len(speakers) else None
+            label = f"[{offset + i + 1}]" + (f" (говорит: {speaker})" if speaker else "")
+            parts.append({"type": "text", "text": f"{label} OCR draft: {g['text']}"})
             parts.append({"type": "image_url", "image_url": {
                 "url": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode(),
             }})
         messages = [{"role": "user", "content": parts}]
-        raw_out = chat(TRANSLATE_MODEL, messages, max_tokens=max(1024, 220 * len(batch)))
-        start, end = raw_out.find("{"), raw_out.rfind("}") + 1
-        data = json.loads(raw_out[start:end])
-        items = data.get("regions") or data.get("translations") or []
-        if not isinstance(items, list) or len(items) != len(batch):
-            raise ValueError("vision refine returned wrong region count")
-        for g, item in zip(batch, items):
+        max_tokens = max(1536, 300 * len(batch))
+        data = None
+        last_error = None
+        for _attempt in range(2):
+            raw_out = chat(
+                TRANSLATE_MODEL, messages, max_tokens=max_tokens,
+                extra={"response_format": {"type": "json_object"}},
+            )
+            try:
+                start, end = raw_out.find("{"), raw_out.rfind("}") + 1
+                parsed = json.loads(raw_out[start:end])
+                items = parsed.get("regions") or parsed.get("translations") or []
+                if isinstance(items, list) and len(items) == len(batch):
+                    data = items
+                    break
+                last_error = ValueError("vision refine returned wrong region count")
+            except (ValueError, json.JSONDecodeError, AttributeError) as e:
+                last_error = e
+        if data is None:
+            raise last_error or ValueError("vision refine failed")
+        for g, item in zip(batch, data):
             if isinstance(item, str):
                 text, translated = g["text"], item
             else:
@@ -411,16 +678,30 @@ def refine_translate_regions(image_b64, groups, source_lang, target_lang, glossa
     return results
 
 
-def ocr_rapid_regions(image_b64, source_lang, target_lang, glossary=None):
+def ocr_rapid_regions(
+    image_b64,
+    source_lang,
+    target_lang,
+    glossary=None,
+    profile_context="",
+    speakers=None,
+    page_context="",
+):
     groups = [g for g in rapid_ocr_lines(image_b64) if is_useful_region(g["text"])]
     if not groups:
         return []
     if VISION_REFINE and "translategemma" not in TRANSLATE_MODEL:
         try:
-            return refine_translate_regions(image_b64, groups, source_lang, target_lang, glossary=glossary)
+            return refine_translate_regions(
+                image_b64, groups, source_lang, target_lang, glossary=glossary,
+                profile_context=profile_context, speakers=speakers, page_context=page_context,
+            )
         except Exception as e:
             sys.stderr.write(f"vision refine failed, falling back to text-only: {e}\n")
-    translations = translate_regions(groups, source_lang, target_lang, glossary=glossary)
+    translations = translate_regions(
+        groups, source_lang, target_lang, glossary=glossary,
+        profile_context=profile_context, speakers=speakers,
+    )
     return [
         {"text": g["text"], "translated_text": translated, "bbox": g["bbox"]}
         for g, translated in zip(groups, translations)
@@ -458,17 +739,89 @@ def cache_put(key, value):
     (CACHE_DIR / f"{hashlib.sha256(key.encode()).hexdigest()}.json").write_text(json.dumps(value, ensure_ascii=False))
 
 
-def translate_page(image_b64, source_lang, target_lang, regions=False, glossary=None):
+def translate_page(
+    image_b64,
+    source_lang,
+    target_lang,
+    regions=False,
+    glossary=None,
+    series_id=None,
+    chapter_id=None,
+    page_index=None,
+    series_title=None,
+    chapter_name=None,
+):
+    if series_id:
+        with _profile_lock(series_id):
+            return translate_page_locked(
+                image_b64, source_lang, target_lang, regions=regions, glossary=glossary,
+                series_id=series_id, chapter_id=chapter_id, page_index=page_index,
+                series_title=series_title, chapter_name=chapter_name,
+            )
+    return translate_page_locked(
+        image_b64, source_lang, target_lang, regions=regions, glossary=glossary,
+        series_id=series_id, chapter_id=chapter_id, page_index=page_index,
+        series_title=series_title, chapter_name=chapter_name,
+    )
+
+
+def translate_page_locked(
+    image_b64,
+    source_lang,
+    target_lang,
+    regions=False,
+    glossary=None,
+    series_id=None,
+    chapter_id=None,
+    page_index=None,
+    series_title=None,
+    chapter_name=None,
+):
     glossary = glossary or DEFAULT_GLOSSARY
-    key = f"page6|{OCR_MODEL}|{TRANSLATE_MODEL}|{source_lang}|{target_lang}|{glossary}|{image_b64}|regions={regions}"
+    key = (
+        f"page8|{OCR_MODEL}|{TRANSLATE_MODEL}|{source_lang}|{target_lang}|{glossary}|"
+        f"{series_id or ''}|{image_b64}|regions={regions}"
+    )
     if (hit := cache_get(key)) is not None:
         return {**hit, "cached": True}
     save_debug_image(image_b64)
     if regions:
+        groups = []
         try:
-            result = {"regions": ocr_rapid_regions(image_b64, source_lang, target_lang, glossary=glossary)}
+            groups = [g for g in rapid_ocr_lines(image_b64) if is_useful_region(g["text"])]
         except Exception as e:
             sys.stderr.write(f"rapidocr failed: {e}\n")
+        if groups:
+            profile_context = ""
+            speakers = None
+            page_context = ""
+            if series_id:
+                profile = load_profile(series_id)
+                try:
+                    analysis = analyze_page_profile(
+                        series_id, groups, page_index, profile,
+                        series_title=series_title, chapter_name=chapter_name,
+                    )
+                    if analysis:
+                        speakers = normalized_speakers(analysis, len(groups))
+                        merge_profile(series_id, profile, analysis, page_index)
+                except Exception as e:
+                    sys.stderr.write(f"profile analysis failed: {e}\n")
+                profile_context = format_profile_context(profile, page_index)
+                bits = []
+                if series_title:
+                    bits.append(f"Произведение: {series_title}")
+                if chapter_name:
+                    bits.append(f"Глава: {chapter_name}")
+                if page_index is not None:
+                    bits.append(f"Страница: {page_index}")
+                if bits:
+                    page_context = "; ".join(bits) + "."
+            result = {"regions": ocr_rapid_regions(
+                image_b64, source_lang, target_lang, glossary=glossary,
+                profile_context=profile_context, speakers=speakers, page_context=page_context,
+            )}
+        else:
             result = {"regions": []}
         if not result["regions"]:
             result = {"regions": ocr_translate_regions(image_b64, source_lang, target_lang, glossary=glossary)}
@@ -506,11 +859,21 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             self._send(200, {"status": "ok", "llama_url": LLAMA_URL, "ocr_model": "rapidocr",
                              "fallback_ocr_model": OCR_MODEL, "translate_model": TRANSLATE_MODEL,
-                             "rapid_tile_height": RAPID_TILE_HEIGHT, "vision_refine": VISION_REFINE})
+                             "rapid_tile_height": RAPID_TILE_HEIGHT, "vision_refine": VISION_REFINE,
+                             "profiles_dir": str(PROFILES_DIR)})
         elif self.path == "/v1/languages":
             self._send(200, {"source_langs": ["ja", "en", "ko", "zh-Hans", "zh-Hant", "fr", "de", "es"],
                              "target_langs": ["ru", "en", "ja", "ko", "de", "fr", "es", "zh-Hans", "zh-Hant"],
                              "note": "ISO 639-1 codes."})
+        elif self.path.startswith("/v1/profile"):
+            if not self._authed():
+                return self._send(401, {"error": "unauthorized"})
+            from urllib.parse import parse_qs, urlparse
+            series_id = (parse_qs(urlparse(self.path).query).get("series_id") or [None])[0]
+            if not series_id:
+                return self._send(400, {"error": "series_id required"})
+            with _profile_lock(series_id):
+                self._send(200, load_profile(series_id))
         else:
             self._send(404, {"error": "not found"})
 
@@ -533,7 +896,50 @@ class Handler(BaseHTTPRequestHandler):
                     b64, source, target,
                     regions=bool(body.get("regions", True)),
                     glossary=glossary,
+                    series_id=body.get("series_id"),
+                    chapter_id=body.get("chapter_id"),
+                    page_index=body.get("page_index"),
+                    series_title=body.get("series_title"),
+                    chapter_name=body.get("chapter_name"),
                 ))
+            elif self.path == "/v1/profile":
+                series_id = body.get("series_id")
+                if not series_id:
+                    return self._send(400, {"error": "series_id required"})
+                with _profile_lock(series_id):
+                    profile = load_profile(series_id)
+                    changed = False
+                    if isinstance(body.get("glossary"), dict):
+                        for k, v in body["glossary"].items():
+                            profile.setdefault("glossary", {})[str(k).strip()] = str(v).strip()
+                        changed = True
+                    if isinstance(body.get("characters"), list):
+                        chars = profile.setdefault("characters", [])
+                        by_name = {str(c.get("name", "")).lower(): c for c in chars if isinstance(c, dict)}
+                        for item in body["characters"]:
+                            if not isinstance(item, dict) or not str(item.get("name", "")).strip():
+                                continue
+                            name = str(item["name"]).strip()
+                            norm = {
+                                "name": name,
+                                "gender": _normalize_gender(item.get("gender")),
+                                "role": str(item.get("role") or "").strip()[:200],
+                                "speech": str(item.get("speech") or "").strip()[:200],
+                            }
+                            existing = by_name.get(name.lower())
+                            if existing is not None:
+                                existing.update(norm)
+                            elif len(chars) < PROFILE_MAX_CHARACTERS:
+                                chars.append(norm)
+                                by_name[name.lower()] = norm
+                        changed = True
+                    if body.get("clear_summaries"):
+                        profile["page_summaries"] = {}
+                        changed = True
+                    if changed:
+                        profile["updated_at"] = time.time()
+                        save_profile(series_id, profile)
+                    self._send(200, profile)
             else:
                 self._send(404, {"error": "not found"})
         except KeyError as e:

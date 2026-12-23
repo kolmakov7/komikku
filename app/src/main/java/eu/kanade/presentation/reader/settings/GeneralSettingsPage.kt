@@ -6,10 +6,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import eu.kanade.domain.ai.AiTranslatePreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderSettingsScreenModel
 import eu.kanade.tachiyomi.util.system.hasDisplayCutout
 import tachiyomi.i18n.MR
+import tachiyomi.i18n.kmk.KMR
 import tachiyomi.i18n.sy.SYMR
 import tachiyomi.presentation.core.components.CheckboxItem
 import tachiyomi.presentation.core.components.SettingsChipRow
@@ -17,6 +19,8 @@ import tachiyomi.presentation.core.components.SliderItem
 import tachiyomi.presentation.core.i18n.pluralStringResource
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.util.collectAsState
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 
 private val themes = listOf(
     MR.strings.black_background to 1,
@@ -156,4 +160,35 @@ internal fun GeneralPage(screenModel: ReaderSettingsScreenModel) {
         pref = screenModel.preferences.useAutoWebtoon,
     )
     // SY <--
+
+    // KMK -->
+    val aiPref = androidx.compose.runtime.remember { Injekt.get<AiTranslatePreferences>() }
+    val aiEnabled by aiPref.enabled.collectAsState()
+    val aiSource by aiPref.sourceLang.collectAsState()
+    val aiTarget by aiPref.targetLang.collectAsState()
+    CheckboxItem(
+        label = stringResource(KMR.strings.pref_ai_translate_enabled),
+        pref = aiPref.enabled,
+    )
+    if (aiEnabled) {
+        SettingsChipRow(KMR.strings.pref_ai_translate_source_lang) {
+            AiTranslatePreferences.sourceLanguages.forEach { (code, label) ->
+                FilterChip(
+                    selected = aiSource == code,
+                    onClick = { aiPref.sourceLang.set(code) },
+                    label = { Text(label) },
+                )
+            }
+        }
+        SettingsChipRow(KMR.strings.pref_ai_translate_target_lang) {
+            AiTranslatePreferences.targetLanguages.forEach { (code, label) ->
+                FilterChip(
+                    selected = aiTarget == code,
+                    onClick = { aiPref.targetLang.set(code) },
+                    label = { Text(label) },
+                )
+            }
+        }
+    }
+    // KMK <--
 }

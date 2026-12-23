@@ -10,7 +10,7 @@ class AiTranslatePreferences(
     val enabled: Preference<Boolean> = preferenceStore.getBoolean("kmk_ai_translate_enabled", false)
     val endpoint: Preference<String> = preferenceStore.getString("kmk_ai_translate_endpoint", "https://ext.ooosh.ru/ai-translate")
     val token: Preference<String> = preferenceStore.getString("kmk_ai_translate_token", "")
-    val sourceLang: Preference<String> = preferenceStore.getString("kmk_ai_translate_source_lang", "ja")
+    val sourceLang: Preference<String> = preferenceStore.getString("kmk_ai_translate_source_lang", "en")
     val targetLang: Preference<String> = preferenceStore.getString("kmk_ai_translate_target_lang", "ru")
 
     companion object {

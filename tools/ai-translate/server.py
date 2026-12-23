@@ -18,6 +18,7 @@ import json
 import os
 import re
 import sys
+import threading
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -136,6 +137,97 @@ def ocr_translate_regions(image_b64, source_lang, target_lang, model=OCR_MODEL):
     return out
 
 
+def _rapid_engine():
+    global _RAPID
+    if _RAPID is None:
+        from rapidocr_onnxruntime import RapidOCR  # optional dependency
+        _RAPID = RapidOCR()
+    return _RAPID
+
+
+_RAPID = None
+_OCR_LOCK = threading.Lock()
+
+
+def rapid_ocr_lines(image_b64):
+    """Exact OCR line boxes via RapidOCR. Returns [] if unavailable / no text."""
+    import io
+    import numpy as np
+    from PIL import Image
+
+    raw = base64.b64decode(image_b64)
+    image = Image.open(io.BytesIO(raw)).convert("RGB")
+    width, height = image.size
+    with _OCR_LOCK:
+        result, _ = _rapid_engine()(np.array(image))
+    lines = []
+    for item in result or []:
+        box, text, score = item[0], item[1], item[2]
+        if not text or not str(text).strip():
+            continue
+        xs = [float(p[0]) for p in box]
+        ys = [float(p[1]) for p in box]
+        x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
+        lines.append({
+            "text": str(text).strip(),
+            "y1": y1, "y2": y2, "x1": x1, "x2": x2,
+            "h": max(1.0, y2 - y1),
+        })
+    groups = group_ocr_lines(lines)
+    for g in groups:
+        g["bbox"] = [
+            round(g["x1"] / width * 1000), round(g["y1"] / height * 1000),
+            round(g["x2"] / width * 1000), round(g["y2"] / height * 1000),
+        ]
+    return groups
+
+
+def group_ocr_lines(lines):
+    """Merge OCR lines that belong to the same text block / speech bubble."""
+    lines = sorted(lines, key=lambda l: (l["y1"], l["x1"]))
+    groups = []
+    for line in lines:
+        merged = False
+        for group in groups:
+            gx1, gx2 = group["x1"], group["x2"]
+            overlap = min(gx2, line["x2"]) - max(gx1, line["x1"])
+            min_width = min(gx2 - gx1, line["x2"] - line["x1"])
+            if overlap <= 0.25 * max(1.0, min_width):
+                continue
+            v_gap = line["y1"] - group["y2"]
+            if v_gap <= 1.35 * max(group["last_h"], line["h"]) and v_gap >= -0.9 * line["h"]:
+                group["text"] = group["text"] + " " + line["text"]
+                group["x1"] = min(group["x1"], line["x1"])
+                group["x2"] = max(group["x2"], line["x2"])
+                group["y2"] = max(group["y2"], line["y2"])
+                group["last_h"] = line["h"]
+                merged = True
+                break
+        if not merged:
+            groups.append({
+                "text": line["text"],
+                "x1": line["x1"], "x2": line["x2"], "y1": line["y1"], "y2": line["y2"],
+                "last_h": line["h"],
+            })
+    return groups
+
+
+def translate_regions(regions, source_lang, target_lang):
+    """Translate each region text separately with TranslateGemma (better quality than batching)."""
+    return [translate_text(r["text"], source_lang, target_lang) for r in regions]
+
+
+def ocr_rapid_regions(image_b64, source_lang, target_lang):
+    groups = rapid_ocr_lines(image_b64)
+    if not groups:
+        return []
+    translations = translate_regions(groups, source_lang, target_lang)
+    return [
+        {"text": g["text"], "translated_text": translated, "bbox": g["bbox"]}
+        for g, translated in zip(groups, translations)
+    ]
+
+
 def cache_get(key):
     if not CACHE_DIR:
         return None
@@ -153,11 +245,17 @@ def cache_put(key, value):
 
 
 def translate_page(image_b64, source_lang, target_lang, regions=False):
-    key = f"page2|{OCR_MODEL}|{TRANSLATE_MODEL}|{source_lang}|{target_lang}|{image_b64}|regions={regions}"
+    key = f"page4|{OCR_MODEL}|{TRANSLATE_MODEL}|{source_lang}|{target_lang}|{image_b64}|regions={regions}"
     if (hit := cache_get(key)) is not None:
         return {**hit, "cached": True}
     if regions:
-        result = {"regions": ocr_translate_regions(image_b64, source_lang, target_lang)}
+        try:
+            result = {"regions": ocr_rapid_regions(image_b64, source_lang, target_lang)}
+        except Exception as e:
+            sys.stderr.write(f"rapidocr failed: {e}\n")
+            result = {"regions": []}
+        if not result["regions"]:
+            result = {"regions": ocr_translate_regions(image_b64, source_lang, target_lang)}
     else:
         source_text = ocr_page(image_b64)
         result = {"source_text": source_text,

@@ -36,6 +36,8 @@ API_TOKEN = os.environ.get("TRANSLATE_API_TOKEN", "")
 CACHE_DIR = Path(os.environ.get("TRANSLATE_CACHE_DIR", "./cache")) if os.environ.get("TRANSLATE_CACHE_DIR", "./cache") else None
 DEBUG_DIR = Path(os.environ["TRANSLATE_DEBUG_DIR"]) if os.environ.get("TRANSLATE_DEBUG_DIR") else None
 DEFAULT_GLOSSARY = os.environ.get("TRANSLATE_GLOSSARY", "")
+VISION_REFINE = os.environ.get("VISION_REFINE", "1") == "1"
+VISION_BATCH = 16
 CHUNK_CHARS = 1500
 SENTENCE_RE = re.compile(r"(?<=[.!?。！？\n])\s+")
 OCR_PROMPT = "Transcribe all text in this manga page exactly, preserving line order. Output only the transcribed text."
@@ -339,10 +341,85 @@ def rapid_ocr_lines(image_b64):
     return groups
 
 
+WATERMARK_RE = re.compile(r"hivetoon|1stkissmanga|discord\.gg|https?://|www\.", re.IGNORECASE)
+
+
+def is_useful_region(text):
+    """Skip watermarks, URLs, pure punctuation/digits and similar non-dialogue noise."""
+    if not text or not any(ch.isalpha() for ch in text):
+        return False
+    if WATERMARK_RE.search(text):
+        return False
+    return True
+
+
+def refine_translate_regions(image_b64, groups, source_lang, target_lang, glossary=None):
+    """Crop each OCR region and let the vision LLM re-read + translate it with page context."""
+    import io
+
+    from PIL import Image
+
+    raw = base64.b64decode(image_b64)
+    image = Image.open(io.BytesIO(raw)).convert("RGB")
+    width, height = image.size
+    instruction = (
+        " The attached images are speech/text regions from ONE manga page, in reading order (1..N). "
+        "For each image, first read the stylized comic font carefully and fix any OCR mistakes in the "
+        "draft, then translate it naturally into the target language using the whole page as context. "
+        "Company names, brands, product/model names and proper names must stay names (original Latin "
+        'spelling or consistent transliteration). Reply ONLY with JSON: '
+        '{"regions":[{"text":"correct source transcription","translated_text":"translation"}]} '
+        "with exactly one item per image, in the same order."
+    )
+    results = []
+    for offset in range(0, len(groups), VISION_BATCH):
+        batch = groups[offset:offset + VISION_BATCH]
+        parts = [{"type": "text", "text": system_prompt(source_lang, target_lang, glossary) + instruction}]
+        for i, g in enumerate(batch):
+            x1, y1, x2, y2 = g["bbox"]
+            px1, py1, px2, py2 = x1 / 1000 * width, y1 / 1000 * height, x2 / 1000 * width, y2 / 1000 * height
+            pad_x = max(10, int(0.02 * width))
+            pad_y = max(10, int(0.45 * max(1.0, py2 - py1)))
+            crop = image.crop((
+                max(0, int(px1) - pad_x), max(0, int(py1) - pad_y),
+                min(width, int(px2) + pad_x), min(height, int(py2) + pad_y),
+            ))
+            buf = io.BytesIO()
+            crop.save(buf, format="PNG")
+            parts.append({"type": "text", "text": f"[{offset + i + 1}] OCR draft: {g['text']}"})
+            parts.append({"type": "image_url", "image_url": {
+                "url": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode(),
+            }})
+        messages = [{"role": "user", "content": parts}]
+        raw_out = chat(TRANSLATE_MODEL, messages, max_tokens=max(1024, 220 * len(batch)))
+        start, end = raw_out.find("{"), raw_out.rfind("}") + 1
+        data = json.loads(raw_out[start:end])
+        items = data.get("regions") or data.get("translations") or []
+        if not isinstance(items, list) or len(items) != len(batch):
+            raise ValueError("vision refine returned wrong region count")
+        for g, item in zip(batch, items):
+            if isinstance(item, str):
+                text, translated = g["text"], item
+            else:
+                text = str(item.get("text") or g["text"]).strip()
+                translated = str(item.get("translated_text") or "").strip()
+            results.append({
+                "text": text,
+                "translated_text": translated,
+                "bbox": g["bbox"],
+            })
+    return results
+
+
 def ocr_rapid_regions(image_b64, source_lang, target_lang, glossary=None):
-    groups = rapid_ocr_lines(image_b64)
+    groups = [g for g in rapid_ocr_lines(image_b64) if is_useful_region(g["text"])]
     if not groups:
         return []
+    if VISION_REFINE and "translategemma" not in TRANSLATE_MODEL:
+        try:
+            return refine_translate_regions(image_b64, groups, source_lang, target_lang, glossary=glossary)
+        except Exception as e:
+            sys.stderr.write(f"vision refine failed, falling back to text-only: {e}\n")
     translations = translate_regions(groups, source_lang, target_lang, glossary=glossary)
     return [
         {"text": g["text"], "translated_text": translated, "bbox": g["bbox"]}
@@ -383,7 +460,7 @@ def cache_put(key, value):
 
 def translate_page(image_b64, source_lang, target_lang, regions=False, glossary=None):
     glossary = glossary or DEFAULT_GLOSSARY
-    key = f"page5|{OCR_MODEL}|{TRANSLATE_MODEL}|{source_lang}|{target_lang}|{glossary}|{image_b64}|regions={regions}"
+    key = f"page6|{OCR_MODEL}|{TRANSLATE_MODEL}|{source_lang}|{target_lang}|{glossary}|{image_b64}|regions={regions}"
     if (hit := cache_get(key)) is not None:
         return {**hit, "cached": True}
     save_debug_image(image_b64)
@@ -429,7 +506,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             self._send(200, {"status": "ok", "llama_url": LLAMA_URL, "ocr_model": "rapidocr",
                              "fallback_ocr_model": OCR_MODEL, "translate_model": TRANSLATE_MODEL,
-                             "rapid_tile_height": RAPID_TILE_HEIGHT})
+                             "rapid_tile_height": RAPID_TILE_HEIGHT, "vision_refine": VISION_REFINE})
         elif self.path == "/v1/languages":
             self._send(200, {"source_langs": ["ja", "en", "ko", "zh-Hans", "zh-Hant", "fr", "de", "es"],
                              "target_langs": ["ru", "en", "ja", "ko", "de", "fr", "es", "zh-Hans", "zh-Hant"],

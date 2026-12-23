@@ -78,6 +78,10 @@ class PagerPageHolder(
      */
     private var extraLoadJob: Job? = null
 
+    // KMK -->
+    private var translationJob: Job? = null
+    // KMK <--
+
     init {
         loadJob = scope.launch { loadPageAndProcessStatus(1) }
         // SY -->
@@ -94,6 +98,11 @@ class PagerPageHolder(
         loadJob = null
         extraLoadJob?.cancel()
         extraLoadJob = null
+        // KMK -->
+        translationJob?.cancel()
+        translationJob = null
+        clearTranslationRegions()
+        // KMK <--
     }
 
     private fun initProgressIndicator() {
@@ -219,33 +228,6 @@ class PagerPageHolder(
                     }
                 }
             }
-            // KMK -->
-            if (aiBytes != null) {
-                android.widget.Toast.makeText(
-                    context,
-                    context.stringResource(tachiyomi.i18n.kmk.KMR.strings.pref_ai_translate_loading),
-                    android.widget.Toast.LENGTH_SHORT,
-                ).show()
-                scope.launch {
-                    val regions = withIOContext {
-                        Injekt.get<eu.kanade.domain.ai.AiTranslateClient>().translatePage(aiBytes)
-                    }
-                    withUIContext {
-                        if (isAttachedToWindow) {
-                            if (regions.isNotEmpty()) {
-                                setTranslationRegions(regions)
-                            } else {
-                                android.widget.Toast.makeText(
-                                    context,
-                                    context.stringResource(tachiyomi.i18n.kmk.KMR.strings.pref_ai_translate_failed),
-                                    android.widget.Toast.LENGTH_SHORT,
-                                ).show()
-                            }
-                        }
-                    }
-                }
-            }
-            // KMK <--
             withUIContext {
                 setImage(
                     source,
@@ -267,6 +249,34 @@ class PagerPageHolder(
                     pageBackground = background
                 }
                 removeErrorLayout()
+                // KMK -->
+                if (aiBytes != null) {
+                    android.widget.Toast.makeText(
+                        context,
+                        context.stringResource(tachiyomi.i18n.kmk.KMR.strings.pref_ai_translate_loading),
+                        android.widget.Toast.LENGTH_SHORT,
+                    ).show()
+                    translationJob?.cancel()
+                    translationJob = scope.launch {
+                        val regions = withIOContext {
+                            Injekt.get<eu.kanade.domain.ai.AiTranslateClient>().translatePage(aiBytes)
+                        }
+                        withUIContext {
+                            if (isAttachedToWindow) {
+                                if (regions.isNotEmpty()) {
+                                    setTranslationRegions(regions)
+                                } else {
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        context.stringResource(tachiyomi.i18n.kmk.KMR.strings.pref_ai_translate_failed),
+                                        android.widget.Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            }
+                        }
+                    }
+                }
+                // KMK <--
             }
         } catch (e: Throwable) {
             logcat(LogPriority.ERROR, e)

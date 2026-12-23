@@ -99,13 +99,16 @@ open class ReaderPageImageView @JvmOverloads constructor(
         val view = pageView as? SubsamplingScaleImageView ?: return
         if (!view.isReady) return
         val center = view.center ?: return
+        // SSIV center is in source image coordinates; map the source image rect to view coordinates.
+        val left = view.width / 2f - center.x * view.scale
+        val top = view.height / 2f - center.y * view.scale
         overlay.setRegions(
             translationRegions,
             RectF(
-                center.x - view.sWidth * view.scale / 2f,
-                center.y - view.sHeight * view.scale / 2f,
-                center.x + view.sWidth * view.scale / 2f,
-                center.y + view.sHeight * view.scale / 2f,
+                left,
+                top,
+                left + view.sWidth * view.scale,
+                top + view.sHeight * view.scale,
             ),
         )
     }

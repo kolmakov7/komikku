@@ -34,6 +34,8 @@ import tachiyomi.core.common.util.lang.withUIContext
 import tachiyomi.core.common.util.system.ImageUtil
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.i18n.MR
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 
 /**
  * Holder of the webtoon reader for a single page of a chapter.
@@ -194,11 +196,33 @@ class WebtoonPageHolder(
         val streamFn = page?.stream ?: return
 
         try {
+            // KMK -->
+            var aiBytes: ByteArray? = null
+            // KMK <--
             val (source, isAnimated) = withIOContext {
-                val source = streamFn().use { process(Buffer().readFrom(it)) }
+                var source = streamFn().use { process(Buffer().readFrom(it)) }
                 val isAnimated = ImageUtil.isAnimatedAndSupported(source)
+                // KMK -->
+                if (!isAnimated && Injekt.get<eu.kanade.domain.ai.AiTranslatePreferences>().enabled.get()) {
+                    val bytes = source.readByteArray()
+                    source = Buffer().write(bytes)
+                    aiBytes = bytes
+                }
+                // KMK <--
                 Pair(source, isAnimated)
             }
+            // KMK -->
+            if (aiBytes != null) {
+                scope.launch {
+                    val regions = withIOContext {
+                        Injekt.get<eu.kanade.domain.ai.AiTranslateClient>().translatePage(aiBytes)
+                    }
+                    withUIContext {
+                        if (regions.isNotEmpty()) frame.setTranslationRegions(regions)
+                    }
+                }
+            }
+            // KMK <--
             withUIContext {
                 frame.setImage(
                     source,

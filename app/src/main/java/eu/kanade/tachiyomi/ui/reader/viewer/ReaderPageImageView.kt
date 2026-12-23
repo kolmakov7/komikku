@@ -87,6 +87,14 @@ open class ReaderPageImageView @JvmOverloads constructor(
             addView(translationOverlay, MATCH_PARENT, MATCH_PARENT)
         }
         refreshTranslationOverlay()
+        translationOverlay?.post { refreshTranslationOverlay() }
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        // KMK -->
+        if (changed) refreshTranslationOverlay()
+        // KMK <--
     }
 
     fun clearTranslationRegions() {
@@ -97,7 +105,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
     private fun refreshTranslationOverlay() {
         val overlay = translationOverlay ?: return
         val view = pageView as? SubsamplingScaleImageView ?: return
-        if (!view.isReady) return
+        if (!view.isReady || view.width <= 0 || view.height <= 0) return
         val topLeft = view.sourceToViewCoord(0f, 0f) ?: return
         val bottomRight = view.sourceToViewCoord(view.sWidth.toFloat(), view.sHeight.toFloat()) ?: return
         overlay.setRegions(
@@ -381,6 +389,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
                     this@ReaderPageImageView.onImageLoaded()
                     // KMK -->
                     refreshTranslationOverlay()
+                    post { refreshTranslationOverlay() }
                     // KMK <--
                 }
 

@@ -1,6 +1,8 @@
 package eu.kanade.domain.ai
 
 import android.util.Base64
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import logcat.LogPriority
@@ -12,6 +14,7 @@ import tachiyomi.core.common.util.system.logcat
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 // KMK -->
@@ -52,11 +55,32 @@ class AiTranslateClient(
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
-    private val cache = mutableMapOf<String, List<TranslatedRegion>>()
+    private val cache = ConcurrentHashMap<String, List<TranslatedRegion>>()
+    private val inFlight = ConcurrentHashMap<String, CompletableDeferred<List<TranslatedRegion>>>()
 
-    suspend fun translatePage(imageBytes: ByteArray): List<TranslatedRegion> = runCatching {
+    suspend fun translatePage(imageBytes: ByteArray): List<TranslatedRegion> {
         val key = cacheKey(imageBytes)
-        cache[key]?.let { return@runCatching it }
+        cache[key]?.let { return it }
+        val deferred = CompletableDeferred<List<TranslatedRegion>>()
+        inFlight.putIfAbsent(key, deferred)?.let { return it.await() }
+        var regions: List<TranslatedRegion> = emptyList()
+        try {
+            regions = fetchPage(imageBytes)
+            cache[key] = regions
+        } catch (e: CancellationException) {
+            deferred.complete(emptyList())
+            inFlight.remove(key)
+            throw e
+        } catch (e: Exception) {
+            logcat(LogPriority.ERROR, e)
+        } finally {
+            inFlight.remove(key)
+            deferred.complete(regions)
+        }
+        return regions
+    }
+
+    private fun fetchPage(imageBytes: ByteArray): List<TranslatedRegion> {
         val endpoint = preferences.endpoint.get().trimEnd('/')
         val request = Request.Builder()
             .url("$endpoint/v1/translate/page")
@@ -79,18 +103,15 @@ class AiTranslateClient(
             if (!it.isSuccessful) error("AI translate HTTP ${it.code}")
             it.body?.string().orEmpty()
         }
-        json.decodeFromString<PageResponse>(body).regions
-            .filter { it.bbox.size == 4 }
+        return json.decodeFromString<PageResponse>(body).regions
+            .filter { it.bbox.size == 4 && it.translated_text.isNotBlank() }
             .map { TranslatedRegion(it.text, it.translated_text, it.bbox) }
-            .also { cache[key] = it }
-    }.getOrElse {
-        logcat(LogPriority.ERROR, it)
-        emptyList()
     }
 
     private fun cacheKey(imageBytes: ByteArray): String {
+        val prefix = "${preferences.endpoint.get()}|${preferences.sourceLang.get()}|${preferences.targetLang.get()}"
         val digest = MessageDigest.getInstance("SHA-256")
-            .digest("${preferences.sourceLang.get()}|${preferences.targetLang.get()}".toByteArray() + imageBytes)
+            .digest(prefix.toByteArray() + imageBytes)
         return digest.joinToString("") { "%02x".format(it) }
     }
 }

@@ -249,6 +249,9 @@ abstract class PagerViewer(
         val pages = page.chapter.pages ?: return
         logcat { "onReaderPageSelected: ${page.number}/${pages.size}" }
         activity.onPageSelected(page, hasExtraPage)
+        // KMK -->
+        eu.kanade.domain.ai.AiTranslatePrefetcher.onPageSelected(page)
+        // KMK <--
 
         // Notify holder of page change
         getPageHolder(page)?.onPageSelected(forward)

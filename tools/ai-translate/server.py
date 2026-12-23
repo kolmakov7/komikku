@@ -99,6 +99,43 @@ def ocr_page(image_b64, model=OCR_MODEL):
     ]}], max_tokens=1024)
 
 
+LANG_NAMES = {
+    "en": "English", "ru": "Russian", "ja": "Japanese", "ko": "Korean",
+    "zh-Hans": "Simplified Chinese", "zh-Hant": "Traditional Chinese",
+    "fr": "French", "de": "German", "es": "Spanish",
+}
+
+
+def ocr_translate_regions(image_b64, source_lang, target_lang, model=OCR_MODEL):
+    """Single-pass OCR + translation: one vision model call per page (no model swap)."""
+    src = LANG_NAMES.get(source_lang, source_lang)
+    dst = LANG_NAMES.get(target_lang, target_lang)
+    prompt = (
+        f"Find all text regions in this manga page. For each region transcribe the text "
+        f"and translate it from {src} ({source_lang}) to {dst} ({target_lang}). "
+        'Reply ONLY with JSON: {"regions":[{"text":"...","translated_text":"...",'
+        '"bbox":[x_min,y_min,x_max,y_max]}]}. '
+        'Coordinates are integers 0-1000 relative to image width/height.'
+    )
+    raw = chat(model, [{"role": "user", "content": [
+        {"type": "text", "text": prompt},
+        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_b64}"}},
+    ]}], max_tokens=2048)
+    start, end = raw.find("{"), raw.rfind("}") + 1
+    out = []
+    for r in json.loads(raw[start:end]).get("regions", []):
+        bbox = [int(v) for v in r.get("bbox") or r.get("bbox_2d") or []]
+        text = r.get("text") or ""
+        translated = r.get("translated_text") or ""
+        if translated and len(bbox) == 4:
+            out.append({"text": text, "translated_text": translated, "bbox": bbox})
+    if not out:
+        # Model returned regions without translations: fall back to text translator.
+        for r in ocr_regions(image_b64):
+            out.append({**r, "translated_text": translate_text(r["text"], source_lang, target_lang)})
+    return out
+
+
 def cache_get(key):
     if not CACHE_DIR:
         return None
@@ -116,13 +153,11 @@ def cache_put(key, value):
 
 
 def translate_page(image_b64, source_lang, target_lang, regions=False):
-    key = f"page|{OCR_MODEL}|{TRANSLATE_MODEL}|{source_lang}|{target_lang}|{image_b64}|regions={regions}"
+    key = f"page2|{OCR_MODEL}|{TRANSLATE_MODEL}|{source_lang}|{target_lang}|{image_b64}|regions={regions}"
     if (hit := cache_get(key)) is not None:
         return {**hit, "cached": True}
     if regions:
-        result = {"regions": [
-            {**r, "translated_text": translate_text(r["text"], source_lang, target_lang)}
-            for r in ocr_regions(image_b64)]}
+        result = {"regions": ocr_translate_regions(image_b64, source_lang, target_lang)}
     else:
         source_text = ocr_page(image_b64)
         result = {"source_text": source_text,

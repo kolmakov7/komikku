@@ -22,12 +22,9 @@ class TranslationOverlayView(context: Context) : View(context) {
     private var regions: List<TranslatedRegion> = emptyList()
     private var imageRect = RectF()
 
-    init {
-        setWillNotDraw(false)
-    }
-
+    private val density = resources.displayMetrics.density
     private val bgPaint = Paint().apply {
-        color = Color.argb(210, 0, 0, 0)
+        color = Color.argb(225, 0, 0, 0)
         style = Paint.Style.FILL
     }
     private val textPaint = Paint().apply {
@@ -35,6 +32,10 @@ class TranslationOverlayView(context: Context) : View(context) {
         typeface = Typeface.DEFAULT_BOLD
         textAlign = Paint.Align.CENTER
         isAntiAlias = true
+    }
+
+    init {
+        setWillNotDraw(false)
     }
 
     fun setRegions(regions: List<TranslatedRegion>, imageRect: RectF) {
@@ -54,27 +55,99 @@ class TranslationOverlayView(context: Context) : View(context) {
         val h = imageRect.height()
         for (region in regions) {
             if (region.bbox.size != 4) continue
-            val rect = RectF(
+            val box = RectF(
                 imageRect.left + w * region.bbox[0] / 1000f,
                 imageRect.top + h * region.bbox[1] / 1000f,
                 imageRect.left + w * region.bbox[2] / 1000f,
                 imageRect.top + h * region.bbox[3] / 1000f,
             )
-            val lines = region.translatedText.lines().filter { it.isNotBlank() }
-            if (lines.isEmpty()) continue
-            val textHeight = max(24f, min(72f, rect.height() * 0.45f))
-            textPaint.textSize = textHeight
-            val lineHeight = textPaint.fontMetrics.run { descent - ascent + leading }
-            val total = lineHeight * lines.size
-            // Keep the box at least as tall as the translated text.
-            val drawRect = RectF(rect.left, rect.top, rect.right, rect.top + max(rect.height(), total + 12f))
-            canvas.drawRoundRect(drawRect, 8f, 8f, bgPaint)
-            var y = drawRect.top + (drawRect.height() - total) / 2f - textPaint.fontMetrics.ascent
-            for (line in lines) {
-                canvas.drawText(line, drawRect.centerX(), y, textPaint)
-                y += lineHeight
-            }
+            drawTranslatedRegion(canvas, region.translatedText, box)
         }
+    }
+
+    private fun drawTranslatedRegion(canvas: Canvas, text: String, box: RectF) {
+        if (text.isBlank() || box.width() <= 2f || box.height() <= 1f) return
+        val maxWidth = box.width().coerceAtLeast(24f * density)
+        val maxFont = min(14f * density, max(10f * density, box.height() * 0.75f))
+        val minFont = 9f * density
+        val allowedHeight = box.height() * 1.8f
+
+        var chosenSize = minFont
+        var chosenLines = emptyList<String>()
+        var size = maxFont
+        while (size >= minFont) {
+            textPaint.textSize = size
+            val lines = wrap(text, textPaint, maxWidth)
+            val lineHeight = lineSpacing()
+            if (lines.size * lineHeight <= allowedHeight) {
+                chosenSize = size
+                chosenLines = lines
+                break
+            }
+            size -= 1f
+        }
+        if (chosenLines.isEmpty()) {
+            textPaint.textSize = minFont
+            chosenLines = wrap(text, textPaint, maxWidth)
+        }
+
+        val lineHeight = with(textPaint) { fontMetrics.run { descent - ascent + leading } }
+            .coerceAtLeast(chosenSize * 1.1f)
+        val totalHeight = lineHeight * chosenLines.size
+        val drawBox = RectF(
+            box.left,
+            box.top,
+            box.right,
+            max(box.bottom, box.top + totalHeight + 8f * density),
+        )
+        canvas.drawRoundRect(drawBox, 6f * density, 6f * density, bgPaint)
+
+        textPaint.textSize = chosenSize
+        val metrics = textPaint.fontMetrics
+        var y = drawBox.top + (drawBox.height() - totalHeight) / 2f - metrics.ascent
+        for (line in chosenLines) {
+            canvas.drawText(line, drawBox.centerX(), y, textPaint)
+            y += lineHeight
+        }
+    }
+
+    private fun lineSpacing(): Float = with(textPaint) {
+        fontMetrics.run { descent - ascent + leading }
+    }.coerceAtLeast(textPaint.textSize * 1.1f)
+
+    private fun wrap(text: String, paint: Paint, maxWidth: Float): List<String> {
+        val result = mutableListOf<String>()
+        for (paragraph in text.replace("\r", "").split("\n")) {
+            val words = paragraph.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+            if (words.isEmpty()) continue
+            var line = ""
+            for (word in words) {
+                val candidate = if (line.isEmpty()) word else "$line $word"
+                if (paint.measureText(candidate) <= maxWidth) {
+                    line = candidate
+                } else {
+                    if (line.isNotEmpty()) result.add(line)
+                    if (paint.measureText(word) <= maxWidth) {
+                        line = word
+                    } else {
+                        // Break very long words / CJK runs by characters.
+                        var chunk = ""
+                        for (ch in word) {
+                            val next = chunk + ch
+                            if (chunk.isNotEmpty() && paint.measureText(next) > maxWidth) {
+                                result.add(chunk)
+                                chunk = ch.toString()
+                            } else {
+                                chunk = next
+                            }
+                        }
+                        line = chunk
+                    }
+                }
+            }
+            if (line.isNotEmpty()) result.add(line)
+        }
+        return result
     }
 }
 // KMK <--

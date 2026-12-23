@@ -7,6 +7,7 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.view.View
+import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import eu.kanade.domain.ai.TranslatedRegion
 import kotlin.math.max
 import kotlin.math.min
@@ -14,13 +15,15 @@ import kotlin.math.min
 // KMK -->
 /**
  * Draws translated regions over the page image. Coordinates are 0..1000
- * relative to the source image; [imageRect] is the image rect in view
- * coordinates (from the underlying SubsamplingScaleImageView transform),
- * so boxes follow zoom/pan.
+ * relative to the source image. The image rect is resolved from the current
+ * [SubsamplingScaleImageView] state on every draw so it stays correct after
+ * layout changes, recycling and zoom/pan without depending on refresh timing.
  */
-class TranslationOverlayView(context: Context) : View(context) {
+class TranslationOverlayView(
+    context: Context,
+    private val imageViewProvider: () -> SubsamplingScaleImageView?,
+) : View(context) {
     private var regions: List<TranslatedRegion> = emptyList()
-    private var imageRect = RectF()
 
     private val density = resources.displayMetrics.density
     private val bgPaint = Paint().apply {
@@ -38,9 +41,8 @@ class TranslationOverlayView(context: Context) : View(context) {
         setWillNotDraw(false)
     }
 
-    fun setRegions(regions: List<TranslatedRegion>, imageRect: RectF) {
+    fun setRegions(regions: List<TranslatedRegion>) {
         this.regions = regions
-        this.imageRect = imageRect
         invalidate()
     }
 
@@ -49,8 +51,18 @@ class TranslationOverlayView(context: Context) : View(context) {
         invalidate()
     }
 
+    private fun imageRect(): RectF? {
+        val view = imageViewProvider() ?: return null
+        if (!view.isReady || view.width <= 0 || view.height <= 0) return null
+        val topLeft = view.sourceToViewCoord(0f, 0f) ?: return null
+        val bottomRight = view.sourceToViewCoord(view.sWidth.toFloat(), view.sHeight.toFloat()) ?: return null
+        if (bottomRight.x <= topLeft.x || bottomRight.y <= topLeft.y) return null
+        return RectF(topLeft.x, topLeft.y, bottomRight.x, bottomRight.y)
+    }
+
     override fun onDraw(canvas: Canvas) {
-        if (regions.isEmpty() || imageRect.isEmpty) return
+        if (regions.isEmpty()) return
+        val imageRect = imageRect() ?: return
         val w = imageRect.width()
         val h = imageRect.height()
         for (region in regions) {

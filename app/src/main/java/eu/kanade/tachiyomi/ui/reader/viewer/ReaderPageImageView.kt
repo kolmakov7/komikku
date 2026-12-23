@@ -72,20 +72,19 @@ open class ReaderPageImageView @JvmOverloads constructor(
 
     // KMK -->
     private var translationOverlay: TranslationOverlayView? = null
-    private var translationRegions: List<eu.kanade.domain.ai.TranslatedRegion> = emptyList()
 
     fun setTranslationRegions(regions: List<eu.kanade.domain.ai.TranslatedRegion>) {
-        translationRegions = regions
         if (regions.isEmpty()) {
             translationOverlay?.clear()
             return
         }
         if (translationOverlay == null) {
-            translationOverlay = TranslationOverlayView(context).apply {
+            translationOverlay = TranslationOverlayView(context) { pageView as? SubsamplingScaleImageView }.apply {
                 setBackgroundColor(android.graphics.Color.TRANSPARENT)
             }
             addView(translationOverlay, MATCH_PARENT, MATCH_PARENT)
         }
+        translationOverlay?.setRegions(regions)
         refreshTranslationOverlay()
         translationOverlay?.post { refreshTranslationOverlay() }
     }
@@ -98,20 +97,11 @@ open class ReaderPageImageView @JvmOverloads constructor(
     }
 
     fun clearTranslationRegions() {
-        translationRegions = emptyList()
         translationOverlay?.clear()
     }
 
     private fun refreshTranslationOverlay() {
-        val overlay = translationOverlay ?: return
-        val view = pageView as? SubsamplingScaleImageView ?: return
-        if (!view.isReady || view.width <= 0 || view.height <= 0) return
-        val topLeft = view.sourceToViewCoord(0f, 0f) ?: return
-        val bottomRight = view.sourceToViewCoord(view.sWidth.toFloat(), view.sHeight.toFloat()) ?: return
-        overlay.setRegions(
-            translationRegions,
-            RectF(topLeft.x, topLeft.y, bottomRight.x, bottomRight.y),
-        )
+        translationOverlay?.invalidate()
     }
     // KMK <--
 

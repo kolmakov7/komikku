@@ -22,6 +22,10 @@ class TranslationOverlayView(context: Context) : View(context) {
     private var regions: List<TranslatedRegion> = emptyList()
     private var imageRect = RectF()
 
+    init {
+        setWillNotDraw(false)
+    }
+
     private val bgPaint = Paint().apply {
         color = Color.argb(210, 0, 0, 0)
         style = Paint.Style.FILL

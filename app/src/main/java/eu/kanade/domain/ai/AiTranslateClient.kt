@@ -48,7 +48,10 @@ class AiTranslateClient(
         .readTimeout(180, TimeUnit.SECONDS)
         .build(),
 ) {
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
     private val cache = mutableMapOf<String, List<TranslatedRegion>>()
 
     suspend fun translatePage(imageBytes: ByteArray): List<TranslatedRegion> = runCatching {

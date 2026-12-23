@@ -2,14 +2,18 @@
 """AI manga translation proxy for Komikku.
 
 Local llama-swap (OpenAI-compatible) pipeline, no external cloud:
-  page image -> OCR (qwen3-vl-8b) -> translation (translategemma:12b)
+  page image -> RapidOCR (exact line boxes, CPU) -> grouped speech blocks
+             -> qwen4:35b-a3b translation with manga context/glossary
   raw text   -> translation only
 
-Stdlib only. Run:  python3 server.py [--host 127.0.0.1] [--port 8765]
+Deps: pip install -r requirements.txt (rapidocr_onnxruntime, pillow, numpy)
+Run:  venv/bin/python server.py [--host 127.0.0.1] [--port 8765]
 Env: LLAMA_SWAP_URL (default http://127.0.0.1:8080/v1),
-     OCR_MODEL (qwen3-vl-8b), TRANSLATE_MODEL (translategemma:12b),
+     OCR_MODEL (qwen4:35b-a3b fallback if RapidOCR finds no text),
+     TRANSLATE_MODEL (qwen4:35b-a3b, or translategemma:12b),
      TRANSLATE_API_TOKEN (optional Bearer, empty = open),
-     TRANSLATE_CACHE_DIR (default ./cache, "" disables).
+     TRANSLATE_CACHE_DIR (default ./cache, "" disables),
+     TRANSLATE_DEBUG_DIR (optional save uploaded page images for debugging).
 """
 import argparse
 import base64
@@ -19,19 +23,33 @@ import os
 import re
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 LLAMA_URL = os.environ.get("LLAMA_SWAP_URL", "http://127.0.0.1:8080/v1").rstrip("/")
-OCR_MODEL = os.environ.get("OCR_MODEL", "qwen3-vl-8b")
-TRANSLATE_MODEL = os.environ.get("TRANSLATE_MODEL", "translategemma:12b")
+OCR_MODEL = os.environ.get("OCR_MODEL", "qwen4:35b-a3b")
+TRANSLATE_MODEL = os.environ.get("TRANSLATE_MODEL", "qwen4:35b-a3b")
 API_TOKEN = os.environ.get("TRANSLATE_API_TOKEN", "")
 CACHE_DIR = Path(os.environ.get("TRANSLATE_CACHE_DIR", "./cache")) if os.environ.get("TRANSLATE_CACHE_DIR", "./cache") else None
+DEBUG_DIR = Path(os.environ["TRANSLATE_DEBUG_DIR"]) if os.environ.get("TRANSLATE_DEBUG_DIR") else None
+DEFAULT_GLOSSARY = os.environ.get("TRANSLATE_GLOSSARY", "")
 CHUNK_CHARS = 1500
 SENTENCE_RE = re.compile(r"(?<=[.!?。！？\n])\s+")
 OCR_PROMPT = "Transcribe all text in this manga page exactly, preserving line order. Output only the transcribed text."
+RAPID_TILE_HEIGHT = 2000
+RAPID_TILE_OVERLAP = 200
+
+_RAPID = None
+_OCR_LOCK = threading.Lock()
+
+LANG_NAMES = {
+    "en": "English", "ru": "Russian", "ja": "Japanese", "ko": "Korean",
+    "zh-Hans": "Simplified Chinese", "zh-Hant": "Traditional Chinese",
+    "fr": "French", "de": "German", "es": "Spanish",
+}
 
 
 def chat(model, messages, max_tokens=1024, extra=None):
@@ -65,18 +83,90 @@ def chunk_text(text, limit=CHUNK_CHARS):
     return chunks
 
 
-def translate_text(text, source_lang, target_lang, model=TRANSLATE_MODEL):
+def system_prompt(source_lang, target_lang, glossary=None):
+    src = LANG_NAMES.get(source_lang, source_lang)
+    dst = LANG_NAMES.get(target_lang, target_lang)
+    terms = [t.strip() for t in (glossary or "").split(",") if t.strip()]
+    if target_lang == "ru":
+        prompt = (
+            f"Ты профессиональный переводчик корейских вебтунов и манги на русский язык "
+            f"(исходный язык: {src}). Переводи диалоги естественно, точно и с учётом контекста, "
+            "сохраняя смысл, тон, стиль и имена собственные. Названия компаний, брендов, "
+            "продуктов, моделей и имена собственные НЕ переводи как обычные слова: сохраняй их "
+            "в оригинальном латинском написании или используй единую транслитерацию "
+            "(например, Fantasy — это компания/бренд, а не «фантастика»; Sunyang Card, "
+            "HW Motors, Escuilo — названия). Не добавляй пояснений и не опускай детали."
+        )
+        if terms:
+            prompt += " Глоссарий (сохраняй именно так): " + "; ".join(terms) + "."
+        return prompt
+    prompt = (
+        f"You are a professional manga/webtoon translator translating from {src} to {dst}. "
+        "Translate dialogue naturally and accurately, using context and keeping the tone. "
+        "Do NOT translate company names, brands, products, model names or proper names as ordinary "
+        "words: keep them in their original Latin spelling or consistent transliteration "
+        "(e.g. Fantasy is a company/brand, not the genre 'fantasy'). "
+        "Do not add explanations and do not omit details."
+    )
+    if terms:
+        prompt += " Glossary (keep as is): " + "; ".join(terms) + "."
+    return prompt
+
+
+def translate_text(text, source_lang, target_lang, model=None, glossary=None):
     if not text.strip():
         return ""
-    kwargs = {"source_lang_code": source_lang, "target_lang_code": target_lang}
-    return "\n\n".join(
-        chat(model, [{"role": "user", "content": chunk}], max_tokens=2048,
-             extra={"chat_template_kwargs": kwargs}).strip() for chunk in chunk_text(text)
+    model = model or TRANSLATE_MODEL
+    if "translategemma" in model:
+        kwargs = {"source_lang_code": source_lang, "target_lang_code": target_lang}
+        return "\n\n".join(
+            chat(model, [{"role": "user", "content": chunk}], max_tokens=2048,
+                 extra={"chat_template_kwargs": kwargs}).strip() for chunk in chunk_text(text)
+        )
+    return chat(
+        model,
+        [
+            {"role": "system", "content": system_prompt(source_lang, target_lang, glossary)},
+            {"role": "user", "content": text},
+        ],
+        max_tokens=2048,
+    ).strip()
+
+
+def translate_regions(regions, source_lang, target_lang, glossary=None):
+    """Translate all region texts in one context-aware request, preserving order."""
+    if not regions:
+        return []
+    texts = [r["text"] for r in regions]
+    model = TRANSLATE_MODEL
+    if "translategemma" in model:
+        return [translate_text(t, source_lang, target_lang, model, glossary) for t in texts]
+    system = system_prompt(source_lang, target_lang, glossary) + (
+        ' Ответ верни строго в JSON: {"translations":["...", ...]} — по одной строке перевода '
+        "на каждую строку из lines, в том же порядке."
     )
+    raw = chat(
+        model,
+        [
+            {"role": "system", "content": system},
+            {"role": "user", "content": json.dumps({"lines": texts}, ensure_ascii=False)},
+        ],
+        max_tokens=max(1024, 256 * len(texts)),
+    )
+    try:
+        start, end = raw.find("{"), raw.rfind("}") + 1
+        data = json.loads(raw[start:end])
+        translations = data.get("translations") or data.get("lines") or []
+        if isinstance(translations, list) and len(translations) == len(texts):
+            return [str(t).strip() for t in translations]
+    except (ValueError, TypeError, json.JSONDecodeError):
+        pass
+    # Fallback: translate each line individually.
+    return [translate_text(t, source_lang, target_lang, model, glossary) for t in texts]
 
 
 def ocr_regions(image_b64, model=OCR_MODEL):
-    """Text regions with bbox [x_min, y_min, x_max, y_max] in 0..1000 coords."""
+    """Fallback: text regions with bbox [x_min, y_min, x_max, y_max] in 0..1000 coords."""
     prompt = ('Find all text regions in this manga page. Reply ONLY with JSON: '
               '{"regions":[{"text":"...","bbox":[x_min,y_min,x_max,y_max]}]}. '
               'Coordinates are integers 0-1000 relative to image width/height.')
@@ -100,23 +190,19 @@ def ocr_page(image_b64, model=OCR_MODEL):
     ]}], max_tokens=1024)
 
 
-LANG_NAMES = {
-    "en": "English", "ru": "Russian", "ja": "Japanese", "ko": "Korean",
-    "zh-Hans": "Simplified Chinese", "zh-Hant": "Traditional Chinese",
-    "fr": "French", "de": "German", "es": "Spanish",
-}
-
-
-def ocr_translate_regions(image_b64, source_lang, target_lang, model=OCR_MODEL):
-    """Single-pass OCR + translation: one vision model call per page (no model swap)."""
+def ocr_translate_regions(image_b64, source_lang, target_lang, glossary=None, model=OCR_MODEL):
+    """Fallback when RapidOCR finds no text: OCR+translation with a vision model."""
     src = LANG_NAMES.get(source_lang, source_lang)
     dst = LANG_NAMES.get(target_lang, target_lang)
+    terms = (" Glossary: " + glossary + ".") if glossary else ""
     prompt = (
         f"Find all text regions in this manga page. For each region transcribe the text "
         f"and translate it from {src} ({source_lang}) to {dst} ({target_lang}). "
+        "Keep company/brand/proper names as names, do not translate them as ordinary words."
+        f"{terms} "
         'Reply ONLY with JSON: {"regions":[{"text":"...","translated_text":"...",'
         '"bbox":[x_min,y_min,x_max,y_max]}]}. '
-        'Coordinates are integers 0-1000 relative to image width/height.'
+        "Coordinates are integers 0-1000 relative to image width/height."
     )
     raw = chat(model, [{"role": "user", "content": [
         {"type": "text", "text": prompt},
@@ -131,9 +217,8 @@ def ocr_translate_regions(image_b64, source_lang, target_lang, model=OCR_MODEL):
         if translated and len(bbox) == 4:
             out.append({"text": text, "translated_text": translated, "bbox": bbox})
     if not out:
-        # Model returned regions without translations: fall back to text translator.
         for r in ocr_regions(image_b64):
-            out.append({**r, "translated_text": translate_text(r["text"], source_lang, target_lang)})
+            out.append({**r, "translated_text": translate_text(r["text"], source_lang, target_lang, glossary=glossary)})
     return out
 
 
@@ -143,43 +228,6 @@ def _rapid_engine():
         from rapidocr_onnxruntime import RapidOCR  # optional dependency
         _RAPID = RapidOCR()
     return _RAPID
-
-
-_RAPID = None
-_OCR_LOCK = threading.Lock()
-
-
-def rapid_ocr_lines(image_b64):
-    """Exact OCR line boxes via RapidOCR. Returns [] if unavailable / no text."""
-    import io
-    import numpy as np
-    from PIL import Image
-
-    raw = base64.b64decode(image_b64)
-    image = Image.open(io.BytesIO(raw)).convert("RGB")
-    width, height = image.size
-    with _OCR_LOCK:
-        result, _ = _rapid_engine()(np.array(image))
-    lines = []
-    for item in result or []:
-        box, text, score = item[0], item[1], item[2]
-        if not text or not str(text).strip():
-            continue
-        xs = [float(p[0]) for p in box]
-        ys = [float(p[1]) for p in box]
-        x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
-        lines.append({
-            "text": str(text).strip(),
-            "y1": y1, "y2": y2, "x1": x1, "x2": x2,
-            "h": max(1.0, y2 - y1),
-        })
-    groups = group_ocr_lines(lines)
-    for g in groups:
-        g["bbox"] = [
-            round(g["x1"] / width * 1000), round(g["y1"] / height * 1000),
-            round(g["x2"] / width * 1000), round(g["y2"] / height * 1000),
-        ]
-    return groups
 
 
 def group_ocr_lines(lines):
@@ -212,20 +260,109 @@ def group_ocr_lines(lines):
     return groups
 
 
-def translate_regions(regions, source_lang, target_lang):
-    """Translate each region text separately with TranslateGemma (better quality than batching)."""
-    return [translate_text(r["text"], source_lang, target_lang) for r in regions]
+def dedupe_ocr_lines(lines):
+    """Remove duplicate detections from overlapping OCR tiles."""
+    lines = sorted(lines, key=lambda l: (l["y1"], l["x1"]))
+    out = []
+    for line in lines:
+        duplicate = False
+        lw = max(1.0, line["x2"] - line["x1"])
+        lh = max(1.0, line["y2"] - line["y1"])
+        for kept in out:
+            kw = max(1.0, kept["x2"] - kept["x1"])
+            kh = max(1.0, kept["y2"] - kept["y1"])
+            x_overlap = min(line["x2"], kept["x2"]) - max(line["x1"], kept["x1"])
+            y_overlap = min(line["y2"], kept["y2"]) - max(line["y1"], kept["y1"])
+            if x_overlap > 0.4 * min(lw, kw) and y_overlap > 0.4 * min(lh, kh):
+                if line.get("score", 0.0) > kept.get("score", 0.0):
+                    kept.update(line)
+                duplicate = True
+                break
+        if not duplicate:
+            out.append(dict(line))
+    return out
 
 
-def ocr_rapid_regions(image_b64, source_lang, target_lang):
+def rapid_ocr_lines(image_b64):
+    """Exact OCR line boxes via RapidOCR (tiled for long webtoon pages)."""
+    import io
+
+    import numpy as np
+    from PIL import Image
+
+    raw = base64.b64decode(image_b64)
+    image = Image.open(io.BytesIO(raw)).convert("RGB")
+    width, height = image.size
+    strips = []
+    if height <= RAPID_TILE_HEIGHT + RAPID_TILE_OVERLAP:
+        strips.append((0, height))
+    else:
+        step = RAPID_TILE_HEIGHT - RAPID_TILE_OVERLAP
+        y = 0
+        while y < height:
+            y2 = min(height, y + RAPID_TILE_HEIGHT)
+            strips.append((y, y2))
+            if y2 >= height:
+                break
+            y += step
+
+    lines = []
+    with _OCR_LOCK:
+        engine = _rapid_engine()
+        for top, bottom in strips:
+            crop = image.crop((0, top, width, bottom))
+            result, _ = engine(
+                np.array(crop),
+                box_thresh=0.3,
+                unclip_ratio=1.7,
+                text_score=0.35,
+            )
+            for item in result or []:
+                box, text, score = item[0], item[1], item[2]
+                if not text or not str(text).strip():
+                    continue
+                xs = [float(p[0]) for p in box]
+                ys = [float(p[1]) + top for p in box]
+                x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
+                lines.append({
+                    "text": str(text).strip(),
+                    "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+                    "h": max(1.0, y2 - y1),
+                    "score": float(score),
+                })
+    groups = group_ocr_lines(dedupe_ocr_lines(lines))
+    for g in groups:
+        g["bbox"] = [
+            round(g["x1"] / width * 1000), round(g["y1"] / height * 1000),
+            round(g["x2"] / width * 1000), round(g["y2"] / height * 1000),
+        ]
+    return groups
+
+
+def ocr_rapid_regions(image_b64, source_lang, target_lang, glossary=None):
     groups = rapid_ocr_lines(image_b64)
     if not groups:
         return []
-    translations = translate_regions(groups, source_lang, target_lang)
+    translations = translate_regions(groups, source_lang, target_lang, glossary=glossary)
     return [
         {"text": g["text"], "translated_text": translated, "bbox": g["bbox"]}
         for g, translated in zip(groups, translations)
     ]
+
+
+def save_debug_image(image_b64):
+    if not DEBUG_DIR:
+        return
+    try:
+        DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+        raw = base64.b64decode(image_b64)
+        name = time.strftime("page_%Y%m%d_%H%M%S.png")
+        (DEBUG_DIR / name).write_bytes(raw)
+        files = sorted(DEBUG_DIR.glob("page_*.png"))
+        for old in files[:-20]:
+            old.unlink(missing_ok=True)
+    except Exception as e:  # debugging aid must never break translation
+        sys.stderr.write(f"debug save failed: {e}\n")
 
 
 def cache_get(key):
@@ -244,31 +381,34 @@ def cache_put(key, value):
     (CACHE_DIR / f"{hashlib.sha256(key.encode()).hexdigest()}.json").write_text(json.dumps(value, ensure_ascii=False))
 
 
-def translate_page(image_b64, source_lang, target_lang, regions=False):
-    key = f"page4|{OCR_MODEL}|{TRANSLATE_MODEL}|{source_lang}|{target_lang}|{image_b64}|regions={regions}"
+def translate_page(image_b64, source_lang, target_lang, regions=False, glossary=None):
+    glossary = glossary or DEFAULT_GLOSSARY
+    key = f"page5|{OCR_MODEL}|{TRANSLATE_MODEL}|{source_lang}|{target_lang}|{glossary}|{image_b64}|regions={regions}"
     if (hit := cache_get(key)) is not None:
         return {**hit, "cached": True}
+    save_debug_image(image_b64)
     if regions:
         try:
-            result = {"regions": ocr_rapid_regions(image_b64, source_lang, target_lang)}
+            result = {"regions": ocr_rapid_regions(image_b64, source_lang, target_lang, glossary=glossary)}
         except Exception as e:
             sys.stderr.write(f"rapidocr failed: {e}\n")
             result = {"regions": []}
         if not result["regions"]:
-            result = {"regions": ocr_translate_regions(image_b64, source_lang, target_lang)}
+            result = {"regions": ocr_translate_regions(image_b64, source_lang, target_lang, glossary=glossary)}
     else:
         source_text = ocr_page(image_b64)
         result = {"source_text": source_text,
-                  "translated_text": translate_text(source_text, source_lang, target_lang)}
+                  "translated_text": translate_text(source_text, source_lang, target_lang, glossary=glossary)}
     cache_put(key, result)
     return {**result, "cached": False}
 
 
-def translate_text_api(text, source_lang, target_lang):
-    key = f"text|{TRANSLATE_MODEL}|{source_lang}|{target_lang}|{text}"
+def translate_text_api(text, source_lang, target_lang, glossary=None):
+    glossary = glossary or DEFAULT_GLOSSARY
+    key = f"text2|{TRANSLATE_MODEL}|{source_lang}|{target_lang}|{glossary}|{text}"
     if (hit := cache_get(key)) is not None:
         return {"translated_text": hit, "cached": True}
-    result = translate_text(text, source_lang, target_lang)
+    result = translate_text(text, source_lang, target_lang, glossary=glossary)
     cache_put(key, result)
     return {"translated_text": result, "cached": False}
 
@@ -287,11 +427,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self._send(200, {"status": "ok", "llama_url": LLAMA_URL, "ocr_model": OCR_MODEL, "translate_model": TRANSLATE_MODEL})
+            self._send(200, {"status": "ok", "llama_url": LLAMA_URL, "ocr_model": "rapidocr",
+                             "fallback_ocr_model": OCR_MODEL, "translate_model": TRANSLATE_MODEL,
+                             "rapid_tile_height": RAPID_TILE_HEIGHT})
         elif self.path == "/v1/languages":
             self._send(200, {"source_langs": ["ja", "en", "ko", "zh-Hans", "zh-Hant", "fr", "de", "es"],
                              "target_langs": ["ru", "en", "ja", "ko", "de", "fr", "es", "zh-Hans", "zh-Hant"],
-                             "note": "ISO 639-1 codes; translategemma supports ~55 languages."})
+                             "note": "ISO 639-1 codes."})
         else:
             self._send(404, {"error": "not found"})
 
@@ -301,13 +443,20 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
             source, target = body["source_lang"], body["target_lang"]
+            glossary = body.get("glossary")
+            if isinstance(glossary, list):
+                glossary = ", ".join(str(g) for g in glossary)
             if self.path == "/v1/translate/text":
-                self._send(200, translate_text_api(body["text"], source, target))
+                self._send(200, translate_text_api(body["text"], source, target, glossary=glossary))
             elif self.path == "/v1/translate/page":
-                b64 = body.get("image_base64") or base64.b64encode(body["image"]).decode()
+                b64 = body.get("image_base64") or (base64.b64encode(body["image"]).decode() if "image" in body else None)
                 if not b64:
                     return self._send(400, {"error": "image_base64 required"})
-                self._send(200, translate_page(b64, source, target, regions=bool(body.get("regions", True))))
+                self._send(200, translate_page(
+                    b64, source, target,
+                    regions=bool(body.get("regions", True)),
+                    glossary=glossary,
+                ))
             else:
                 self._send(404, {"error": "not found"})
         except KeyError as e:
@@ -324,7 +473,8 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
     a = ap.parse_args()
-    print(f"ai-translate on http://{a.host}:{a.port} -> {LLAMA_URL} (ocr={OCR_MODEL}, translate={TRANSLATE_MODEL})")
+    print(f"ai-translate on http://{a.host}:{a.port} -> {LLAMA_URL} "
+          f"(ocr=rapidocr/fallback {OCR_MODEL}, translate={TRANSLATE_MODEL})")
     ThreadingHTTPServer((a.host, a.port), Handler).serve_forever()
 
 

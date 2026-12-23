@@ -14,22 +14,56 @@ class TestChunk(unittest.TestCase):
         self.assertTrue(all(len(c) <= 1600 for c in chunks))
 
 
-class TestTranslateTextWithStub(unittest.TestCase):
-    def test_translates_each_chunk_with_lang_kwargs(self):
+class TestTranslate(unittest.TestCase):
+    def test_text_uses_system_context(self):
         seen = []
         orig = server.chat
 
         def fake(model, messages, max_tokens=1024, extra=None):
-            seen.append((model, messages[0]["content"], extra))
-            return "RU:" + messages[0]["content"]
+            seen.append((model, messages, extra))
+            return "Привет"
 
         server.chat = fake
         try:
-            out = server.translate_text("Hello. World!", "en", "ru")
+            out = server.translate_text("Hello", "en", "ru")
         finally:
             server.chat = orig
-        self.assertEqual(out, "RU:Hello. World!")
-        self.assertEqual(seen[0][2], {"chat_template_kwargs": {"source_lang_code": "en", "target_lang_code": "ru"}})
+        self.assertEqual(out, "Привет")
+        self.assertEqual(seen[0][1][0]["role"], "system")
+        self.assertIn("Fantasy", seen[0][1][0]["content"])
+        self.assertIn("компания", seen[0][1][0]["content"])
+
+    def test_regions_json_mapping(self):
+        orig = server.chat
+
+        def fake(model, messages, max_tokens=1024, extra=None):
+            return '{"translations": ["Первый", "Второй"]}'
+
+        server.chat = fake
+        try:
+            out = server.translate_regions([{"text": "One"}, {"text": "Two"}], "en", "ru")
+        finally:
+            server.chat = orig
+        self.assertEqual(out, ["Первый", "Второй"])
+
+
+class TestOcrGrouping(unittest.TestCase):
+    def test_merges_lines_in_one_bubble(self):
+        lines = [
+            {"text": "LINE ONE", "x1": 100, "y1": 100, "x2": 300, "y2": 120, "h": 20},
+            {"text": "LINE TWO", "x1": 110, "y1": 125, "x2": 310, "y2": 145, "h": 20},
+            {"text": "OTHER", "x1": 500, "y1": 500, "x2": 600, "y2": 520, "h": 20},
+        ]
+        groups = server.group_ocr_lines(lines)
+        self.assertEqual(len(groups), 2)
+        self.assertEqual(groups[0]["text"], "LINE ONE LINE TWO")
+
+    def test_dedupe_overlap(self):
+        lines = [
+            {"text": "HELLO", "x1": 10, "y1": 100, "x2": 100, "y2": 120, "h": 20, "score": 0.8},
+            {"text": "HELLO", "x1": 11, "y1": 101, "x2": 101, "y2": 121, "h": 20, "score": 0.9},
+        ]
+        self.assertEqual(len(server.dedupe_ocr_lines(lines)), 1)
 
 
 class TestOcrRegions(unittest.TestCase):

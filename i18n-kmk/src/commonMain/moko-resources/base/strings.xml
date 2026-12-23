@@ -46,6 +46,8 @@
     <string name="pref_ai_translate_token">Translation server token</string>
     <string name="pref_ai_translate_source_lang">Source language</string>
     <string name="pref_ai_translate_target_lang">Target language</string>
+    <string name="pref_ai_translate_loading">AI translation: page sent, waiting for the server…</string>
+    <string name="pref_ai_translate_failed">AI translation failed for this page</string>
     <!-- Preferences -->
       <!-- Appearance section -->
     <string name="pref_custom_theme_style">Custom theme style</string>

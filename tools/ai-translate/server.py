@@ -174,7 +174,7 @@ class Handler(BaseHTTPRequestHandler):
                 b64 = body.get("image_base64") or base64.b64encode(body["image"]).decode()
                 if not b64:
                     return self._send(400, {"error": "image_base64 required"})
-                self._send(200, translate_page(b64, source, target, regions=bool(body.get("regions"))))
+                self._send(200, translate_page(b64, source, target, regions=bool(body.get("regions", True))))
             else:
                 self._send(404, {"error": "not found"})
         except KeyError as e:

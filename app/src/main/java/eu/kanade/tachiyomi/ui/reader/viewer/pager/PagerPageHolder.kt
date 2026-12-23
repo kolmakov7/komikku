@@ -221,12 +221,27 @@ class PagerPageHolder(
             }
             // KMK -->
             if (aiBytes != null) {
+                android.widget.Toast.makeText(
+                    context,
+                    context.stringResource(tachiyomi.i18n.kmk.KMR.strings.pref_ai_translate_loading),
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
                 scope.launch {
                     val regions = withIOContext {
                         Injekt.get<eu.kanade.domain.ai.AiTranslateClient>().translatePage(aiBytes)
                     }
                     withUIContext {
-                        if (isAttachedToWindow && regions.isNotEmpty()) setTranslationRegions(regions)
+                        if (isAttachedToWindow) {
+                            if (regions.isNotEmpty()) {
+                                setTranslationRegions(regions)
+                            } else {
+                                android.widget.Toast.makeText(
+                                    context,
+                                    context.stringResource(tachiyomi.i18n.kmk.KMR.strings.pref_ai_translate_failed),
+                                    android.widget.Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                        }
                     }
                 }
             }

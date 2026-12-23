@@ -21,7 +21,6 @@ import uy.kohesive.injekt.api.get
  * so their overlays are already cached when the reader reaches them.
  */
 object AiTranslatePrefetcher {
-    private const val PREFETCH_AHEAD = 3
     private const val START_DELAY_MS = 1_500L
     private const val PAGE_READY_TIMEOUT_MS = 15_000L
 
@@ -30,11 +29,15 @@ object AiTranslatePrefetcher {
 
     fun onPageSelected(page: ReaderPage) {
         job?.cancel()
-        if (!Injekt.get<AiTranslatePreferences>().enabled.get()) return
+        val preferences = Injekt.get<AiTranslatePreferences>()
+        if (!preferences.enabled.get()) return
+        val ahead = preferences.prefetchPages.get()
+            .coerceIn(AiTranslatePreferences.PREFETCH_MIN, AiTranslatePreferences.PREFETCH_MAX)
+        if (ahead <= 0) return
         val pages = page.chapter.pages ?: return
         val start = page.index + 1
         if (start >= pages.size) return
-        val end = minOf(pages.size, start + PREFETCH_AHEAD)
+        val end = minOf(pages.size, start + ahead)
         val targets = pages.subList(start, end).toList()
         job = scope.launch {
             // Let the current page's translation request reach the server first.

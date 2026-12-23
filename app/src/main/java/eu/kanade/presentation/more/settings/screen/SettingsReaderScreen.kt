@@ -705,6 +705,21 @@ object SettingsReaderScreen : SearchableSettings {
                     title = stringResource(KMR.strings.pref_ai_translate_target_lang),
                     enabled = enabled,
                 ),
+                Preference.PreferenceItem.ListPreference(
+                    preference = aiPref.prefetchPages,
+                    entries = (AiTranslatePreferences.PREFETCH_MIN..AiTranslatePreferences.PREFETCH_MAX)
+                        .associateWith { pages ->
+                            if (pages == 0) {
+                                stringResource(KMR.strings.pref_ai_translate_prefetch_off)
+                            } else {
+                                stringResource(KMR.strings.pref_ai_translate_prefetch_pages, pages)
+                            }
+                        }
+                        .toImmutableMap(),
+                    title = stringResource(KMR.strings.pref_ai_translate_prefetch),
+                    subtitle = stringResource(KMR.strings.pref_ai_translate_prefetch_summary) + " (%s)",
+                    enabled = enabled,
+                ),
                 Preference.PreferenceItem.EditTextPreference(
                     preference = aiPref.endpoint,
                     title = stringResource(KMR.strings.pref_ai_translate_endpoint),

@@ -3,16 +3,24 @@ package eu.kanade.domain.ai
 import android.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import logcat.LogPriority
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import tachiyomi.core.common.util.system.logcat
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -46,6 +54,7 @@ private data class PageRequest(
     val page_index: Int? = null,
     val series_title: String? = null,
     val chapter_name: String? = null,
+    val model: String? = null,
 )
 // KMK <--
 
@@ -64,7 +73,8 @@ class AiTranslateClient(
     private val client: OkHttpClient = Injekt.get<eu.kanade.tachiyomi.network.NetworkHelper>().client
         .newBuilder()
         .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(180, TimeUnit.SECONDS)
+        .readTimeout(600, TimeUnit.SECONDS)
+        .callTimeout(620, TimeUnit.SECONDS)
         .build(),
     private val mlkit: AiTranslateMlkit = AiTranslateMlkit(),
     private val store: AiTranslateStore = AiTranslateStore(),
@@ -92,24 +102,65 @@ class AiTranslateClient(
         loadChapterIfNeeded(context)
         cache[key]?.let { return it }
         val deferred = CompletableDeferred<List<TranslatedRegion>>()
-        inFlight.putIfAbsent(key, deferred)?.let { return it.await() }
+        val existing = inFlight.putIfAbsent(key, deferred)
+        if (existing != null) {
+            return try {
+                existing.await()
+            } catch (e: CancellationException) {
+                if (!currentCoroutineContext().isActive) throw e
+                translatePage(imageBytes, context)
+            }
+        }
         val statusId = AiTranslateStatus.enqueue(imageBytes)
         var regions: List<TranslatedRegion> = emptyList()
+        var completed = false
         try {
             AiTranslateStatus.start(statusId)
-            regions = translateImage(imageBytes, context)
+            regions = translateWithRetry(imageBytes, context)
             cache[key] = regions
             persist(context, key, regions)
+            deferred.complete(regions)
+            completed = true
         } catch (e: CancellationException) {
+            inFlight.remove(key)
+            deferred.completeExceptionally(e)
             throw e
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e)
+            deferred.complete(emptyList())
+            completed = true
         } finally {
             AiTranslateStatus.finish(statusId)
             inFlight.remove(key)
-            deferred.complete(regions)
+            if (!completed && !deferred.isCompleted) {
+                deferred.complete(emptyList())
+            }
         }
         return regions
+    }
+
+    private suspend fun translateWithRetry(
+        imageBytes: ByteArray,
+        context: AiTranslateContext?,
+    ): List<TranslatedRegion> {
+        var attempt = 0
+        while (true) {
+            try {
+                return translateImage(imageBytes, context)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                attempt++
+                val retryable = e !is AiTranslateHttpException ||
+                    e.code >= 500 ||
+                    e.code == 408 ||
+                    e.code == 429
+                if (!retryable || attempt >= MAX_TRANSLATE_ATTEMPTS) throw e
+                val delayMs = (1000L shl (attempt - 1)).coerceAtMost(8000L)
+                logcat(LogPriority.WARN, e) { "AI translation attempt $attempt failed, retrying in ${delayMs}ms" }
+                delay(delayMs)
+            }
+        }
     }
 
     private suspend fun translateImage(
@@ -160,7 +211,7 @@ class AiTranslateClient(
         }
     }
 
-    private fun fetchPage(imageBytes: ByteArray, context: AiTranslateContext?): List<TranslatedRegion> {
+    private suspend fun fetchPage(imageBytes: ByteArray, context: AiTranslateContext?): List<TranslatedRegion> {
         val endpoint = preferences.endpoint.get().trimEnd('/')
         val request = Request.Builder()
             .url("$endpoint/v1/translate/page")
@@ -179,13 +230,14 @@ class AiTranslateClient(
                         page_index = context?.pageIndex,
                         series_title = context?.seriesTitle,
                         chapter_name = context?.chapterName,
+                        model = preferences.model.get().trim().takeIf { it.isNotEmpty() },
                     ),
                 ).toRequestBody("application/json".toMediaType()),
             )
             .build()
-        val response = client.newCall(request).execute()
+        val response = client.newCall(request).await()
         val body = response.use {
-            if (!it.isSuccessful) error("AI translate HTTP ${it.code}")
+            if (!it.isSuccessful) throw AiTranslateHttpException(it.code)
             it.body?.string().orEmpty()
         }
         return json.decodeFromString<PageResponse>(body).regions
@@ -193,9 +245,38 @@ class AiTranslateClient(
             .map { TranslatedRegion(it.text, it.translated_text, it.bbox) }
     }
 
+    private suspend fun Call.await(): Response = suspendCancellableCoroutine { continuation ->
+        continuation.invokeOnCancellation { cancel() }
+        enqueue(
+            object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (!continuation.isCancelled) {
+                        continuation.resumeWith(Result.failure(e))
+                    }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (continuation.isCancelled) {
+                        response.close()
+                    } else {
+                        continuation.resumeWith(Result.success(response))
+                    }
+                }
+            },
+        )
+    }
+
+    private class AiTranslateHttpException(val code: Int) : IOException("AI translate HTTP $code")
+
+    private companion object {
+        const val CACHE_VERSION = "v2"
+        const val MAX_TRANSLATE_ATTEMPTS = 6
+    }
+
     private fun cacheKey(imageBytes: ByteArray, context: AiTranslateContext?): String {
         val contextKey = context?.let { "${it.seriesId}|${it.chapterId}|${it.pageIndex}" } ?: ""
-        val prefix = "${preferences.engine.get()}|${preferences.endpoint.get()}|${preferences.sourceLang.get()}|" +
+        val prefix = "$CACHE_VERSION|${preferences.engine.get()}|${preferences.model.get()}|" +
+            "${preferences.endpoint.get()}|${preferences.sourceLang.get()}|" +
             "${preferences.targetLang.get()}|$contextKey"
         val digest = MessageDigest.getInstance("SHA-256")
             .digest(prefix.toByteArray() + imageBytes)

@@ -44,6 +44,8 @@
     <string name="pref_ai_translate_enabled_summary">Send page images to the translation server and overlay translations</string>
     <string name="pref_ai_translate_endpoint">Translation server</string>
     <string name="pref_ai_translate_token">Translation server token</string>
+    <string name="pref_ai_translate_model">Model override</string>
+    <string name="pref_ai_translate_model_summary">Empty = local model; e.g. opencode-go/glm-5.3-flash</string>
     <string name="pref_ai_translate_source_lang">Source language</string>
     <string name="pref_ai_translate_target_lang">Target language</string>
     <string name="pref_ai_translate_engine">Translation engine</string>
@@ -51,7 +53,7 @@
     <string name="pref_ai_translate_engine_mlkit">On device (ML Kit, faster/offline)</string>
     <string name="pref_ai_translate_loading">AI translation: page sent, waiting for the server…</string>
     <string name="pref_ai_translate_failed">AI translation failed for this page</string>
-    <string name="pref_ai_translate_status">AI: %1$d 🦜</string>
+    <string name="pref_ai_translate_status">AI: %1$d 🦜 (%2$d/%3$d)</string>
     <string name="pref_ai_translate_prefetch">Prefetch translations</string>
     <string name="pref_ai_translate_prefetch_summary">Translate upcoming pages in the background</string>
     <string name="pref_ai_translate_prefetch_off">Off</string>

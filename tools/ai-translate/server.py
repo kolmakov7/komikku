@@ -20,13 +20,17 @@ import base64
 import hashlib
 import json
 import os
+import queue
 import re
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 import zlib
+from concurrent.futures import Future
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -37,6 +41,10 @@ API_TOKEN = os.environ.get("TRANSLATE_API_TOKEN", "")
 CACHE_DIR = Path(os.environ.get("TRANSLATE_CACHE_DIR", "./cache")) if os.environ.get("TRANSLATE_CACHE_DIR", "./cache") else None
 DEBUG_DIR = Path(os.environ["TRANSLATE_DEBUG_DIR"]) if os.environ.get("TRANSLATE_DEBUG_DIR") else None
 DEFAULT_GLOSSARY = os.environ.get("TRANSLATE_GLOSSARY", "")
+TRANSLATE_PROVIDER = os.environ.get("TRANSLATE_PROVIDER", "local").strip().lower()
+OPENCODE_GO_URL = os.environ.get("OPENCODE_GO_URL", "https://opencode.ai/zen/go/v1").rstrip("/")
+OPENCODE_GO_API_KEY = os.environ.get("OPENCODE_GO_API_KEY", "")
+OPENCODE_SESSION_ID = str(uuid.uuid4())
 VISION_REFINE = os.environ.get("VISION_REFINE", "1") == "1"
 VISION_BATCH = 16
 PROFILES_DIR = Path(os.path.expanduser(os.environ.get("TRANSLATE_PROFILES_DIR", "~/ai-translate/profiles")))
@@ -49,6 +57,7 @@ SENTENCE_RE = re.compile(r"(?<=[.!?。！？\n])\s+")
 OCR_PROMPT = "Transcribe all text in this manga page exactly, preserving line order. Output only the transcribed text."
 RAPID_TILE_HEIGHT = 2000
 RAPID_TILE_OVERLAP = 200
+TRANSLATE_WORKERS = max(1, int(os.environ.get("TRANSLATE_WORKERS", "1") or "1"))
 
 _RAPID = None
 _OCR_LOCK = threading.Lock()
@@ -60,20 +69,52 @@ LANG_NAMES = {
 }
 
 
+def resolve_backend(model):
+    requested = (model or TRANSLATE_MODEL).strip()
+    if requested.startswith("opencode-go/"):
+        return "opencode-go", requested.split("/", 1)[1]
+    if requested.startswith("local/"):
+        return "local", requested.split("/", 1)[1]
+    if TRANSLATE_PROVIDER == "opencode-go":
+        return "opencode-go", requested
+    return "local", requested
+
+
 def chat(model, messages, max_tokens=1024, extra=None):
-    body = {"model": model, "messages": messages, "temperature": 0, "max_tokens": max_tokens}
+    backend, actual_model = resolve_backend(model)
+    body = {"model": actual_model, "messages": messages, "temperature": 0, "max_tokens": max_tokens}
     if extra:
         body.update(extra)
-    req = urllib.request.Request(
-        f"{LLAMA_URL}/chat/completions",
-        data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=300) as resp:
-            return json.load(resp)["choices"][0]["message"]["content"]
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(f"llama-swap {e.code}: {e.read()[:300].decode('utf-8', 'replace')}") from e
+    if backend == "opencode-go":
+        if not OPENCODE_GO_API_KEY:
+            raise RuntimeError("opencode-go: OPENCODE_GO_API_KEY is not configured")
+        url = f"{OPENCODE_GO_URL}/chat/completions"
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {OPENCODE_GO_API_KEY}",
+            "User-Agent": "opencode/1.0",
+            "x-opencode-session": OPENCODE_SESSION_ID,
+        }
+    else:
+        url = f"{LLAMA_URL}/chat/completions"
+        headers = {"Content-Type": "application/json"}
+    for attempt in range(3):
+        req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=600) as resp:
+                return json.load(resp)["choices"][0]["message"]["content"]
+        except urllib.error.HTTPError as e:
+            detail = e.read()[:300].decode("utf-8", "replace")
+            lower = detail.lower()
+            removable = (
+                ("response_format" in lower and "response_format" in body)
+                or ("temperature" in lower and "temperature" in body)
+            )
+            if e.code == 400 and attempt < 2 and removable:
+                body.pop("response_format", None)
+                body.pop("temperature", None)
+                continue
+            raise RuntimeError(f"{backend} {e.code}: {detail}") from e
 
 
 def chunk_text(text, limit=CHUNK_CHARS):
@@ -247,7 +288,7 @@ def format_profile_context(profile, page_index=None, chapter_id=None):
     return "\n".join(parts)
 
 
-def analyze_page_profile(series_id, groups, page_index, profile, series_title=None, chapter_name=None):
+def analyze_page_profile(series_id, groups, page_index, profile, series_title=None, chapter_name=None, model=None):
     """Extract page summary, speakers, new characters and glossary terms from OCR drafts."""
     lines = [g["text"] for g in groups]
     if not lines:
@@ -278,7 +319,7 @@ def analyze_page_profile(series_id, groups, page_index, profile, series_title=No
                 {"role": "user", "content": json.dumps(user, ensure_ascii=False)}]
     for _attempt in range(2):
         raw = chat(
-            TRANSLATE_MODEL,
+            model or TRANSLATE_MODEL,
             messages,
             max_tokens=max(1024, 128 * len(lines) + 512),
             extra={"response_format": {"type": "json_object"}},
@@ -375,12 +416,12 @@ def normalized_speakers(analysis, count):
     return out
 
 
-def translate_regions(regions, source_lang, target_lang, glossary=None, profile_context="", speakers=None):
+def translate_regions(regions, source_lang, target_lang, glossary=None, profile_context="", speakers=None, model=None):
     """Translate all region texts in one context-aware request, preserving order."""
     if not regions:
         return []
     texts = [r["text"] for r in regions]
-    model = TRANSLATE_MODEL
+    model = model or TRANSLATE_MODEL
     if "translategemma" in model:
         return [translate_text(t, source_lang, target_lang, model, glossary) for t in texts]
     system = system_prompt(source_lang, target_lang, glossary)
@@ -470,8 +511,10 @@ def ocr_translate_regions(image_b64, source_lang, target_lang, glossary=None, mo
         if translated and len(bbox) == 4:
             out.append({"text": text, "translated_text": translated, "bbox": bbox})
     if not out:
-        for r in ocr_regions(image_b64):
-            out.append({**r, "translated_text": translate_text(r["text"], source_lang, target_lang, glossary=glossary)})
+        for r in ocr_regions(image_b64, model=model):
+            out.append({**r, "translated_text": translate_text(
+                r["text"], source_lang, target_lang, model=model, glossary=glossary,
+            )})
     return out
 
 
@@ -592,7 +635,7 @@ def rapid_ocr_lines(image_b64):
     return groups
 
 
-WATERMARK_RE = re.compile(r"hivetoon|1stkissmanga|kaynscan|smanqa|toonily|discord|invite you to join|translations?\s*credits?\s*goes?|ko-fi|kofi|patreon|shadoman|support me on|https?://|www\.|asurascans|asura\.gg|join our discord|reaper\s*scans|flame\s*scans", re.IGNORECASE)
+WATERMARK_RE = re.compile(r"hivetoon|1stkissmanga|kaynscan|smanqa|toonily|discord|invite you to join|translations?\s*credits?\s*goes?|ko-fi|kofi|patreon|shadoman|support me on|https?://|www\.|asurascans|asura\.gg|join our discord|reaper\s*scans|flame\s*scans|manhuatop|manhuaplus|\b[\w-]+\.(?:com|org|net|gg|me|io|xyz|site|to)\b", re.IGNORECASE)
 
 
 def is_useful_region(text):
@@ -613,6 +656,7 @@ def refine_translate_regions(
     profile_context="",
     speakers=None,
     page_context="",
+    model=None,
 ):
     """Crop each OCR region and let the vision LLM re-read + translate it with page context."""
     import io
@@ -666,7 +710,7 @@ def refine_translate_regions(
         last_error = None
         for _attempt in range(2):
             raw_out = chat(
-                TRANSLATE_MODEL, messages, max_tokens=max_tokens,
+                model or TRANSLATE_MODEL, messages, max_tokens=max_tokens,
                 extra={"response_format": {"type": "json_object"}},
             )
             try:
@@ -703,21 +747,23 @@ def ocr_rapid_regions(
     profile_context="",
     speakers=None,
     page_context="",
+    model=None,
 ):
     groups = [g for g in rapid_ocr_lines(image_b64) if is_useful_region(g["text"])]
     if not groups:
         return []
-    if VISION_REFINE and "translategemma" not in TRANSLATE_MODEL:
+    if VISION_REFINE and "translategemma" not in (model or TRANSLATE_MODEL):
         try:
             return refine_translate_regions(
                 image_b64, groups, source_lang, target_lang, glossary=glossary,
                 profile_context=profile_context, speakers=speakers, page_context=page_context,
+                model=model,
             )
         except Exception as e:
             sys.stderr.write(f"vision refine failed, falling back to text-only: {e}\n")
     translations = translate_regions(
         groups, source_lang, target_lang, glossary=glossary,
-        profile_context=profile_context, speakers=speakers,
+        profile_context=profile_context, speakers=speakers, model=model,
     )
     return [
         {"text": g["text"], "translated_text": translated, "bbox": g["bbox"]}
@@ -745,18 +791,24 @@ def cache_get(key):
         return None
     try:
         return json.loads((CACHE_DIR / f"{hashlib.sha256(key.encode()).hexdigest()}.json").read_text())
-    except (FileNotFoundError, json.JSONDecodeError):
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
         return None
 
 
 def cache_put(key, value):
     if not CACHE_DIR:
         return
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    (CACHE_DIR / f"{hashlib.sha256(key.encode()).hexdigest()}.json").write_text(json.dumps(value, ensure_ascii=False))
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        path = CACHE_DIR / f"{hashlib.sha256(key.encode()).hexdigest()}.json"
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(value, ensure_ascii=False))
+        os.replace(tmp, path)
+    except OSError as e:
+        sys.stderr.write(f"cache write failed: {e}\n")
 
 
-PAGE_CACHE_VERSION = "page11"
+PAGE_CACHE_VERSION = "page12"
 
 
 def image_crc(image_b64):
@@ -764,18 +816,76 @@ def image_crc(image_b64):
     return zlib.crc32(raw) & 0xFFFFFFFF, len(raw)
 
 
-def page_cache_key_from_crc(crc, size, source_lang, target_lang, regions=False, glossary=None, series_id=None):
+def page_cache_key_from_crc(
+    crc, size, source_lang, target_lang, regions=False, glossary=None, series_id=None, model=None,
+):
     return (
-        f"{PAGE_CACHE_VERSION}|crc={crc:08x}|size={size}|{OCR_MODEL}|{TRANSLATE_MODEL}|"
+        f"{PAGE_CACHE_VERSION}|crc={crc:08x}|size={size}|{OCR_MODEL}|{model or TRANSLATE_MODEL}|"
         f"{source_lang}|{target_lang}|{glossary or ''}|{series_id or ''}|regions={regions}"
     )
 
 
-def page_cache_key(image_b64, source_lang, target_lang, regions=False, glossary=None, series_id=None):
+def page_cache_key(image_b64, source_lang, target_lang, regions=False, glossary=None, series_id=None, model=None):
     crc, size = image_crc(image_b64)
     return page_cache_key_from_crc(
         crc, size, source_lang, target_lang, regions=regions, glossary=glossary, series_id=series_id,
+        model=model,
     )
+
+
+_WORK_QUEUE = queue.Queue()
+_WORKERS = []
+_WORKERS_LOCK = threading.Lock()
+_IN_FLIGHT = {}
+_IN_FLIGHT_LOCK = threading.Lock()
+
+
+def _log(message):
+    sys.stderr.write(f"{time.strftime('%H:%M:%S')} {message}\n")
+
+
+def _worker_loop():
+    while True:
+        job_key, fn, future, enqueued_at, label = _WORK_QUEUE.get()
+        try:
+            if future.set_running_or_notify_cancel():
+                wait = time.time() - enqueued_at
+                if wait > 0.5:
+                    _log(f"worker start wait={wait:.1f}s {label}")
+                future.set_result(fn())
+        except BaseException as e:
+            if not future.done():
+                future.set_exception(e)
+        finally:
+            with _IN_FLIGHT_LOCK:
+                _IN_FLIGHT.pop(job_key, None)
+            _WORK_QUEUE.task_done()
+
+
+def _ensure_workers():
+    with _WORKERS_LOCK:
+        while len(_WORKERS) < TRANSLATE_WORKERS:
+            thread = threading.Thread(
+                target=_worker_loop,
+                name=f"translate-worker-{len(_WORKERS) + 1}",
+                daemon=True,
+            )
+            thread.start()
+            _WORKERS.append(thread)
+
+
+def enqueue_translate(job_key, fn, label=""):
+    _ensure_workers()
+    with _IN_FLIGHT_LOCK:
+        pending = _IN_FLIGHT.get(job_key)
+        if pending is not None:
+            _log(f"dedup {label}")
+            return pending
+        future = Future()
+        _IN_FLIGHT[job_key] = future
+    _log(f"queued {label} depth={_WORK_QUEUE.qsize() + 1}")
+    _WORK_QUEUE.put((job_key, fn, future, time.time(), label))
+    return future
 
 
 def translate_page(
@@ -789,19 +899,29 @@ def translate_page(
     page_index=None,
     series_title=None,
     chapter_name=None,
+    model=None,
 ):
-    if series_id:
-        with _profile_lock(series_id):
+    glossary = glossary or DEFAULT_GLOSSARY
+    crc, size = image_crc(image_b64)
+    key = page_cache_key_from_crc(
+        crc, size, source_lang, target_lang, regions=regions, glossary=glossary, series_id=series_id,
+        model=model,
+    )
+    if (hit := cache_get(key)) is not None:
+        _log(f"cache hit page={page_index} model={model or TRANSLATE_MODEL}")
+        return {**hit, "cached": True}
+
+    def job():
+        lock = _profile_lock(series_id) if series_id else nullcontext()
+        with lock:
             return translate_page_locked(
                 image_b64, source_lang, target_lang, regions=regions, glossary=glossary,
                 series_id=series_id, chapter_id=chapter_id, page_index=page_index,
-                series_title=series_title, chapter_name=chapter_name,
+                series_title=series_title, chapter_name=chapter_name, model=model,
             )
-    return translate_page_locked(
-        image_b64, source_lang, target_lang, regions=regions, glossary=glossary,
-        series_id=series_id, chapter_id=chapter_id, page_index=page_index,
-        series_title=series_title, chapter_name=chapter_name,
-    )
+
+    label = f"page={page_index} chapter={chapter_id} model={model or TRANSLATE_MODEL}"
+    return enqueue_translate(key, job, label).result()
 
 
 def translate_page_locked(
@@ -815,11 +935,13 @@ def translate_page_locked(
     page_index=None,
     series_title=None,
     chapter_name=None,
+    model=None,
 ):
     glossary = glossary or DEFAULT_GLOSSARY
     crc, size = image_crc(image_b64)
     key = page_cache_key_from_crc(
         crc, size, source_lang, target_lang, regions=regions, glossary=glossary, series_id=series_id,
+        model=model,
     )
     if (hit := cache_get(key)) is not None:
         return {**hit, "cached": True}
@@ -844,7 +966,7 @@ def translate_page_locked(
                     t0 = time.time()
                     analysis = analyze_page_profile(
                         series_id, groups, page_index, profile,
-                        series_title=series_title, chapter_name=chapter_name,
+                        series_title=series_title, chapter_name=chapter_name, model=model,
                     )
                     if analysis:
                         speakers = normalized_speakers(analysis, len(groups))
@@ -866,39 +988,55 @@ def translate_page_locked(
             result = {"regions": ocr_rapid_regions(
                 image_b64, source_lang, target_lang, glossary=glossary,
                 profile_context=profile_context, speakers=speakers, page_context=page_context,
+                model=model,
             )}
             sys.stderr.write(f"translate {time.time() - t0:.1f}s page={page_index}\n")
         else:
             result = {"regions": []}
         if not result["regions"] and (ocr_failed or not raw_groups):
-            result = {"regions": ocr_translate_regions(image_b64, source_lang, target_lang, glossary=glossary)}
+            result = {"regions": ocr_translate_regions(
+                image_b64, source_lang, target_lang, glossary=glossary, model=model or OCR_MODEL,
+            )}
     else:
-        source_text = ocr_page(image_b64)
+        source_text = ocr_page(image_b64, model=model or OCR_MODEL)
         result = {"source_text": source_text,
-                  "translated_text": translate_text(source_text, source_lang, target_lang, glossary=glossary)}
+                  "translated_text": translate_text(
+                      source_text, source_lang, target_lang, model=model, glossary=glossary,
+                  )}
     result = {**result, "crc": f"{crc:08x}", "size": size}
     cache_put(key, result)
     return {**result, "cached": False}
 
 
-def translate_text_api(text, source_lang, target_lang, glossary=None):
+def translate_text_api(text, source_lang, target_lang, glossary=None, model=None):
     glossary = glossary or DEFAULT_GLOSSARY
-    key = f"text2|{TRANSLATE_MODEL}|{source_lang}|{target_lang}|{glossary}|{text}"
+    model = model or TRANSLATE_MODEL
+    key = f"text2|{model}|{source_lang}|{target_lang}|{glossary}|{text}"
     if (hit := cache_get(key)) is not None:
         return {"translated_text": hit, "cached": True}
-    result = translate_text(text, source_lang, target_lang, glossary=glossary)
-    cache_put(key, result)
+
+    def job():
+        if (cached := cache_get(key)) is not None:
+            return cached
+        result = translate_text(text, source_lang, target_lang, model=model, glossary=glossary)
+        cache_put(key, result)
+        return result
+
+    result = enqueue_translate(f"text:{key}", job, "text").result()
     return {"translated_text": result, "cached": False}
 
 
 class Handler(BaseHTTPRequestHandler):
     def _send(self, code, obj):
         data = json.dumps(obj, ensure_ascii=False).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _authed(self):
         return not API_TOKEN or self.headers.get("Authorization") == f"Bearer {API_TOKEN}"
@@ -907,6 +1045,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             self._send(200, {"status": "ok", "llama_url": LLAMA_URL, "ocr_model": "rapidocr",
                              "fallback_ocr_model": OCR_MODEL, "translate_model": TRANSLATE_MODEL,
+                             "translate_provider": TRANSLATE_PROVIDER,
+                             "opencode_go_configured": bool(OPENCODE_GO_API_KEY),
+                             "queue_workers": TRANSLATE_WORKERS,
                              "rapid_tile_height": RAPID_TILE_HEIGHT, "vision_refine": VISION_REFINE,
                              "profiles_dir": str(PROFILES_DIR)})
         elif self.path == "/v1/languages":
@@ -935,7 +1076,9 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(glossary, list):
                 glossary = ", ".join(str(g) for g in glossary)
             if self.path == "/v1/translate/text":
-                self._send(200, translate_text_api(body["text"], source, target, glossary=glossary))
+                self._send(200, translate_text_api(
+                    body["text"], source, target, glossary=glossary, model=body.get("model"),
+                ))
             elif self.path == "/v1/translate/page":
                 b64 = body.get("image_base64") or (base64.b64encode(body["image"]).decode() if "image" in body else None)
                 if not b64:
@@ -949,6 +1092,7 @@ class Handler(BaseHTTPRequestHandler):
                     page_index=body.get("page_index"),
                     series_title=body.get("series_title"),
                     chapter_name=body.get("chapter_name"),
+                    model=body.get("model"),
                 ))
             elif self.path == "/v1/profile":
                 series_id = body.get("series_id")

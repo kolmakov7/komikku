@@ -14,6 +14,7 @@ class AiTranslatePreferences(
     val targetLang: Preference<String> = preferenceStore.getString("kmk_ai_translate_target_lang", "ru")
     val prefetchPages: Preference<Int> = preferenceStore.getInt("kmk_ai_translate_prefetch_pages", 3)
     val engine: Preference<String> = preferenceStore.getString("kmk_ai_translate_engine", ENGINE_SERVER)
+    val model: Preference<String> = preferenceStore.getString("kmk_ai_translate_model", "")
 
     companion object {
         const val ENGINE_SERVER = "server"

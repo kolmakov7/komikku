@@ -742,6 +742,12 @@ object SettingsReaderScreen : SearchableSettings {
                     title = stringResource(KMR.strings.pref_ai_translate_token),
                     enabled = enabled && engine == AiTranslatePreferences.ENGINE_SERVER,
                 ),
+                Preference.PreferenceItem.EditTextPreference(
+                    preference = aiPref.model,
+                    title = stringResource(KMR.strings.pref_ai_translate_model),
+                    subtitle = stringResource(KMR.strings.pref_ai_translate_model_summary) + " (%s)",
+                    enabled = enabled && engine == AiTranslatePreferences.ENGINE_SERVER,
+                ),
             ),
         )
     }

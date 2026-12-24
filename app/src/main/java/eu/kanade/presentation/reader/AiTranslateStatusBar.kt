@@ -37,7 +37,12 @@ fun AiTranslateStatusBar(modifier: Modifier = Modifier) {
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
-            text = stringResource(KMR.strings.pref_ai_translate_status, status.remainingParrots),
+            text = stringResource(
+                KMR.strings.pref_ai_translate_status,
+                status.remainingParrots,
+                status.completedJobs,
+                status.totalJobs,
+            ),
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(bottom = 4.dp),

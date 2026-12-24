@@ -1,107 +1,83 @@
 package eu.kanade.domain.ai
 
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
 import kotlin.math.ceil
 import kotlin.math.max
 
 // KMK -->
 /**
- * Tracks the pending AI translation workload in "parrots" (complexity units
- * estimated from the image size). New requests add weight, active requests
- * drain smoothly, and completed requests remove their remaining weight.
+ * Tracks pending AI translation work in "parrots" (estimated from image size)
+ * and the number of finished/total pages in the current batch.
  */
 object AiTranslateStatus {
     data class State(
         val remainingParrots: Int = 0,
         val peakParrots: Int = 0,
         val activeJobs: Int = 0,
+        val completedJobs: Int = 0,
+        val totalJobs: Int = 0,
     )
 
-    private class Job(var weight: Int, var remaining: Float) {
-        var running = false
-        var lastTickNanos = 0L
-    }
+    private class Job(val weight: Int)
 
     private val lock = Any()
     private val jobs = LinkedHashMap<Long, Job>()
     private var nextId = 1L
     private var peak = 0
+    private var completed = 0
+    private var total = 0
 
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state.asStateFlow()
-
-    init {
-        CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
-            while (true) {
-                delay(100)
-                tick()
-            }
-        }
-    }
 
     fun weightFor(imageBytes: ByteArray): Int = max(5, imageBytes.size / 20_000)
 
     fun enqueue(imageBytes: ByteArray): Long {
         val weight = weightFor(imageBytes)
         synchronized(lock) {
+            if (jobs.isEmpty()) {
+                peak = 0
+                completed = 0
+                total = 0
+            }
             val id = nextId++
-            jobs[id] = Job(weight, weight.toFloat())
-            publishStateLocked()
+            jobs[id] = Job(weight)
+            total++
+            publishLocked()
             return id
         }
     }
 
-    fun start(id: Long) {
-        synchronized(lock) {
-            val job = jobs[id] ?: return
-            job.running = true
-            job.lastTickNanos = System.nanoTime()
-            publishStateLocked()
-        }
-    }
+    fun start(id: Long) = Unit
 
     fun finish(id: Long) {
         synchronized(lock) {
-            jobs.remove(id)
-            if (jobs.isEmpty()) peak = 0
-            publishStateLocked()
-        }
-    }
-
-    private fun tick() {
-        synchronized(lock) {
-            val now = System.nanoTime()
-            var changed = false
-            for (job in jobs.values) {
-                if (!job.running) continue
-                val dtSeconds = ((now - job.lastTickNanos).coerceAtLeast(0L)) / 1_000_000_000f
-                job.lastTickNanos = now
-                if (dtSeconds <= 0f) continue
-                val estimatedSeconds = max(4f, job.weight * 0.55f)
-                val rate = job.weight / estimatedSeconds
-                val before = job.remaining
-                job.remaining = (job.remaining - rate * dtSeconds).coerceAtLeast(1f)
-                if (job.remaining != before) changed = true
+            if (jobs.remove(id) != null) {
+                completed++
             }
-            if (changed) publishStateLocked()
+            if (jobs.isEmpty()) {
+                peak = 0
+                completed = 0
+                total = 0
+            }
+            publishLocked()
         }
     }
 
-    private fun publishStateLocked() {
-        val remaining = jobs.values.sumOf { it.remaining.toDouble() }
-        val total = ceil(remaining).toInt().coerceAtLeast(if (jobs.isEmpty()) 0 else 1)
-        if (jobs.isNotEmpty()) peak = max(peak, total)
+    private fun publishLocked() {
+        val remaining = jobs.values.sumOf { it.weight.toDouble() }
+        val parrots = ceil(remaining).toInt().coerceAtLeast(if (jobs.isEmpty()) 0 else 1)
+        if (jobs.isNotEmpty()) {
+            peak = max(peak, parrots)
+        }
         _state.value = State(
-            remainingParrots = if (jobs.isEmpty()) 0 else total,
+            remainingParrots = if (jobs.isEmpty()) 0 else parrots,
             peakParrots = peak,
             activeJobs = jobs.size,
+            completedJobs = if (jobs.isEmpty()) 0 else completed,
+            totalJobs = if (jobs.isEmpty()) 0 else total,
         )
     }
 }

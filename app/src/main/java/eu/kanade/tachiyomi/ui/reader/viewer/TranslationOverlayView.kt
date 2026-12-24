@@ -87,10 +87,10 @@ class TranslationOverlayView(
         val maxFont = max(11f * density, min(bgBox.height() * 1.2f, 100f * density))
         val allowedHeight = bgBox.height() * 1.15f
 
-        fun layoutFor(size: Float): Pair<List<String>, Float> {
+        fun layoutFor(size: Float): Triple<List<String>, Float, Boolean> {
             textPaint.textSize = size
-            val lines = wrap(text, textPaint, maxWidth)
-            return lines to lineSpacing() * lines.size
+            val wrapped = wrap(text, textPaint, maxWidth)
+            return Triple(wrapped.lines, lineSpacing() * wrapped.lines.size, wrapped.brokeWord)
         }
 
         var low = minFont
@@ -99,8 +99,8 @@ class TranslationOverlayView(
         var chosenLines = emptyList<String>()
         while (high - low > 0.5f) {
             val mid = (low + high) / 2f
-            val (lines, height) = layoutFor(mid)
-            if (height <= allowedHeight) {
+            val (lines, height, brokeWord) = layoutFor(mid)
+            if (height <= allowedHeight && !brokeWord) {
                 chosenSize = mid
                 chosenLines = lines
                 low = mid
@@ -109,7 +109,7 @@ class TranslationOverlayView(
             }
         }
         if (chosenLines.isEmpty()) {
-            val (lines, _) = layoutFor(minFont)
+            val (lines, _, _) = layoutFor(minFont)
             chosenSize = minFont
             chosenLines = lines
         }
@@ -133,8 +133,11 @@ class TranslationOverlayView(
         fontMetrics.run { descent - ascent + leading }
     }.coerceAtLeast(textPaint.textSize * 1.1f)
 
-    private fun wrap(text: String, paint: Paint, maxWidth: Float): List<String> {
+    private data class WrapResult(val lines: List<String>, val brokeWord: Boolean)
+
+    private fun wrap(text: String, paint: Paint, maxWidth: Float): WrapResult {
         val result = mutableListOf<String>()
+        var brokeWord = false
         for (paragraph in text.replace("\r", "").split("\n")) {
             val words = paragraph.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
             if (words.isEmpty()) continue
@@ -148,7 +151,7 @@ class TranslationOverlayView(
                     if (paint.measureText(word) <= maxWidth) {
                         line = word
                     } else {
-                        // Break very long words / CJK runs by characters.
+                        brokeWord = true
                         var chunk = ""
                         for (ch in word) {
                             val next = chunk + ch
@@ -165,7 +168,7 @@ class TranslationOverlayView(
             }
             if (line.isNotEmpty()) result.add(line)
         }
-        return result
+        return WrapResult(result, brokeWord)
     }
 }
 // KMK <--

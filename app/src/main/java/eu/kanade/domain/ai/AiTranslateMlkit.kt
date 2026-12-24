@@ -124,7 +124,8 @@ class AiTranslateMlkit {
         private val WATERMARK_RE = Regex(
             "hivetoon|1stkissmanga|kaynscan|smanqa|toonily|discord|invite you to join|" +
                 "translations?\\s*credits?\\s*goes?|ko-fi|kofi|patreon|shadoman|support me on|" +
-                "https?://|www\\.|asurascans|asura\\.gg|reaper\\s*scans|flame\\s*scans",
+                "https?://|www\\.|asurascans|asura\\.gg|reaper\\s*scans|flame\\s*scans|" +
+                "manhuatop|manhuaplus|\\b[\\w-]+\\.(?:com|org|net|gg|me|io|xyz|site|to)\\b",
             RegexOption.IGNORE_CASE,
         )
     }

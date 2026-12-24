@@ -65,6 +65,10 @@ class TestOcrGrouping(unittest.TestCase):
         ]
         self.assertEqual(len(server.dedupe_ocr_lines(lines)), 1)
 
+    def test_watermark_domains_filtered(self):
+        for text in ("manhuatop.org", "KAYNSCAN.COM", "Join Our Discord", "ASURASCANS.COM"):
+            self.assertFalse(server.is_useful_region(text))
+
 
 class TestOcrRegions(unittest.TestCase):
     def test_parses_bbox_and_bbox_2d(self):
@@ -153,6 +157,51 @@ class TestPageCache(unittest.TestCase):
                 ) = orig
         self.assertEqual(out["regions"], [])
         self.assertEqual(fallback_called, [])
+
+
+class TestQueue(unittest.TestCase):
+    def test_fifo_and_dedupe(self):
+        import threading
+
+        order = []
+        gate = threading.Event()
+
+        def first():
+            gate.wait(1)
+            order.append(1)
+            return 1
+
+        future1 = server.enqueue_translate("test-fifo-1", first, "first")
+        future2 = server.enqueue_translate("test-fifo-2", lambda: order.append(2) or 2, "second")
+        future2dup = server.enqueue_translate("test-fifo-2", lambda: order.append(3) or 3, "second-dup")
+        gate.set()
+        self.assertEqual(future1.result(2), 1)
+        self.assertEqual(future2.result(2), 2)
+        self.assertEqual(future2dup.result(2), 2)
+        self.assertEqual(order, [1, 2])
+
+    def test_cache_hit_bypasses_queue(self):
+        import base64
+        import tempfile
+        from pathlib import Path
+
+        b64 = base64.b64encode(b"cached-image").decode()
+        orig = (server.CACHE_DIR, server.enqueue_translate)
+        with tempfile.TemporaryDirectory() as d:
+            server.CACHE_DIR = Path(d)
+            key = server.page_cache_key(b64, "en", "ru", regions=True)
+            server.cache_put(key, {"regions": [{"text": "A", "translated_text": "Б", "bbox": [0, 0, 10, 10]}]})
+
+            def fail(*a, **k):
+                raise AssertionError("queue must not be used for a cache hit")
+
+            server.enqueue_translate = fail
+            try:
+                out = server.translate_page(b64, "en", "ru", regions=True)
+            finally:
+                server.CACHE_DIR, server.enqueue_translate = orig
+        self.assertTrue(out["cached"])
+        self.assertEqual(out["regions"][0]["translated_text"], "Б")
 
 
 class TestProfile(unittest.TestCase):

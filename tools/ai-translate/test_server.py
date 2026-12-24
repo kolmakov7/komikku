@@ -129,6 +129,31 @@ class TestPageCache(unittest.TestCase):
             [{"text": "HELLO", "translated_text": "ПРИВЕТ", "bbox": [1, 2, 3, 4]}],
         )
 
+    def test_watermark_only_page_skips_vision_fallback(self):
+        import base64
+        import tempfile
+        from pathlib import Path
+
+        b64 = base64.b64encode(b"credits-image").decode()
+        fallback_called = []
+        orig = (server.CACHE_DIR, server.DEBUG_DIR, server.rapid_ocr_lines, server.ocr_translate_regions)
+        with tempfile.TemporaryDirectory() as d:
+            server.CACHE_DIR = Path(d)
+            server.DEBUG_DIR = None
+            server.rapid_ocr_lines = lambda b: [{"text": "PLEASE SUPPORT ME ON:", "bbox": [0, 0, 10, 10]}]
+            server.ocr_translate_regions = lambda *a, **k: fallback_called.append(1) or []
+            try:
+                out = server.translate_page(b64, "en", "ru", regions=True)
+            finally:
+                (
+                    server.CACHE_DIR,
+                    server.DEBUG_DIR,
+                    server.rapid_ocr_lines,
+                    server.ocr_translate_regions,
+                ) = orig
+        self.assertEqual(out["regions"], [])
+        self.assertEqual(fallback_called, [])
+
 
 class TestProfile(unittest.TestCase):
     def test_merge_and_context(self):

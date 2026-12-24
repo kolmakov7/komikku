@@ -826,9 +826,13 @@ def translate_page_locked(
     save_debug_image(image_b64)
     if regions:
         groups = []
+        raw_groups = []
+        ocr_failed = False
         try:
-            groups = [g for g in rapid_ocr_lines(image_b64) if is_useful_region(g["text"])]
+            raw_groups = rapid_ocr_lines(image_b64)
+            groups = [g for g in raw_groups if is_useful_region(g["text"])]
         except Exception as e:
+            ocr_failed = True
             sys.stderr.write(f"rapidocr failed: {e}\n")
         if groups:
             profile_context = ""
@@ -866,7 +870,7 @@ def translate_page_locked(
             sys.stderr.write(f"translate {time.time() - t0:.1f}s page={page_index}\n")
         else:
             result = {"regions": []}
-        if not result["regions"]:
+        if not result["regions"] and (ocr_failed or not raw_groups):
             result = {"regions": ocr_translate_regions(image_b64, source_lang, target_lang, glossary=glossary)}
     else:
         source_text = ocr_page(image_b64)

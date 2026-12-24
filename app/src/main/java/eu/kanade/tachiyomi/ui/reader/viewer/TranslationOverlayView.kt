@@ -27,11 +27,11 @@ class TranslationOverlayView(
 
     private val density = resources.displayMetrics.density
     private val bgPaint = Paint().apply {
-        color = Color.argb(255, 0, 0, 0)
+        color = Color.WHITE
         style = Paint.Style.FILL
     }
     private val textPaint = Paint().apply {
-        color = Color.WHITE
+        color = Color.BLACK
         typeface = Typeface.DEFAULT_BOLD
         textAlign = Paint.Align.CENTER
         isAntiAlias = true
@@ -79,42 +79,48 @@ class TranslationOverlayView(
 
     private fun drawTranslatedRegion(canvas: Canvas, text: String, box: RectF) {
         if (text.isBlank() || box.width() <= 2f || box.height() <= 1f) return
-        val maxWidth = (box.width() * 0.96f).coerceAtLeast(24f * density)
-        val maxFont = max(11f * density, min(box.height(), 40f * density))
-        val minFont = 7.5f * density
-        val allowedHeight = box.height() * 1.6f
+        val padX = max(4f * density, box.width() * 0.04f)
+        val padY = max(3f * density, box.height() * 0.06f)
+        val bgBox = RectF(box.left - padX, box.top - padY, box.right + padX, box.bottom + padY)
+        val maxWidth = (bgBox.width() * 0.96f).coerceAtLeast(24f * density)
+        val minFont = 6f * density
+        val maxFont = max(11f * density, min(bgBox.height() * 1.2f, 100f * density))
+        val allowedHeight = bgBox.height() * 1.15f
 
-        var chosenSize = minFont
-        var chosenLines = emptyList<String>()
-        var size = maxFont
-        while (size >= minFont) {
+        fun layoutFor(size: Float): Pair<List<String>, Float> {
             textPaint.textSize = size
             val lines = wrap(text, textPaint, maxWidth)
-            val lineHeight = lineSpacing()
-            if (lines.size * lineHeight <= allowedHeight) {
-                chosenSize = size
+            return lines to lineSpacing() * lines.size
+        }
+
+        var low = minFont
+        var high = maxFont
+        var chosenSize = minFont
+        var chosenLines = emptyList<String>()
+        while (high - low > 0.5f) {
+            val mid = (low + high) / 2f
+            val (lines, height) = layoutFor(mid)
+            if (height <= allowedHeight) {
+                chosenSize = mid
                 chosenLines = lines
-                break
+                low = mid
+            } else {
+                high = mid
             }
-            size -= 1f
         }
         if (chosenLines.isEmpty()) {
-            textPaint.textSize = minFont
-            chosenLines = wrap(text, textPaint, maxWidth)
+            val (lines, _) = layoutFor(minFont)
+            chosenSize = minFont
+            chosenLines = lines
         }
 
-        val lineHeight = with(textPaint) { fontMetrics.run { descent - ascent + leading } }
-            .coerceAtLeast(chosenSize * 1.1f)
-        val totalHeight = lineHeight * chosenLines.size
-        val drawBox = RectF(
-            box.left,
-            box.top,
-            box.right,
-            max(box.bottom, box.top + totalHeight + 8f * density),
-        )
-        canvas.drawRoundRect(drawBox, 6f * density, 6f * density, bgPaint)
-
         textPaint.textSize = chosenSize
+        val lineHeight = lineSpacing()
+        val totalHeight = lineHeight * chosenLines.size
+        val bgHeight = max(bgBox.height(), totalHeight + 2f * density)
+        val drawBox = RectF(bgBox.left, bgBox.top, bgBox.right, bgBox.top + bgHeight)
+        canvas.drawRoundRect(drawBox, 5f * density, 5f * density, bgPaint)
+
         val metrics = textPaint.fontMetrics
         var y = drawBox.top + (drawBox.height() - totalHeight) / 2f - metrics.ascent
         for (line in chosenLines) {

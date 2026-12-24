@@ -685,6 +685,7 @@ object SettingsReaderScreen : SearchableSettings {
     private fun getAiTranslateGroup(): Preference.PreferenceGroup {
         val aiPref = remember { Injekt.get<eu.kanade.domain.ai.AiTranslatePreferences>() }
         val enabled by aiPref.enabled.collectAsState()
+        val engine by aiPref.engine.collectAsState()
         return Preference.PreferenceGroup(
             title = stringResource(KMR.strings.pref_ai_translate_category),
             preferenceItems = persistentListOf(
@@ -692,6 +693,17 @@ object SettingsReaderScreen : SearchableSettings {
                     preference = aiPref.enabled,
                     title = stringResource(KMR.strings.pref_ai_translate_enabled),
                     subtitle = stringResource(KMR.strings.pref_ai_translate_enabled_summary),
+                ),
+                Preference.PreferenceItem.ListPreference(
+                    preference = aiPref.engine,
+                    entries = mapOf(
+                        AiTranslatePreferences.ENGINE_SERVER to
+                            stringResource(KMR.strings.pref_ai_translate_engine_server),
+                        AiTranslatePreferences.ENGINE_MLKIT to
+                            stringResource(KMR.strings.pref_ai_translate_engine_mlkit),
+                    ).toImmutableMap(),
+                    title = stringResource(KMR.strings.pref_ai_translate_engine),
+                    enabled = enabled,
                 ),
                 Preference.PreferenceItem.ListPreference(
                     preference = aiPref.sourceLang,
@@ -723,12 +735,12 @@ object SettingsReaderScreen : SearchableSettings {
                 Preference.PreferenceItem.EditTextPreference(
                     preference = aiPref.endpoint,
                     title = stringResource(KMR.strings.pref_ai_translate_endpoint),
-                    enabled = enabled,
+                    enabled = enabled && engine == AiTranslatePreferences.ENGINE_SERVER,
                 ),
                 Preference.PreferenceItem.EditTextPreference(
                     preference = aiPref.token,
                     title = stringResource(KMR.strings.pref_ai_translate_token),
-                    enabled = enabled,
+                    enabled = enabled && engine == AiTranslatePreferences.ENGINE_SERVER,
                 ),
             ),
         )

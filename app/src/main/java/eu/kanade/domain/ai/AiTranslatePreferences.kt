@@ -13,8 +13,11 @@ class AiTranslatePreferences(
     val sourceLang: Preference<String> = preferenceStore.getString("kmk_ai_translate_source_lang", "en")
     val targetLang: Preference<String> = preferenceStore.getString("kmk_ai_translate_target_lang", "ru")
     val prefetchPages: Preference<Int> = preferenceStore.getInt("kmk_ai_translate_prefetch_pages", 3)
+    val engine: Preference<String> = preferenceStore.getString("kmk_ai_translate_engine", ENGINE_SERVER)
 
     companion object {
+        const val ENGINE_SERVER = "server"
+        const val ENGINE_MLKIT = "mlkit"
         const val PREFETCH_MIN = 0
         const val PREFETCH_MAX = 10
         // ISO 639-1 codes accepted by the translate server (tools/ai-translate).

@@ -46,6 +46,9 @@
     <string name="pref_ai_translate_token">Translation server token</string>
     <string name="pref_ai_translate_source_lang">Source language</string>
     <string name="pref_ai_translate_target_lang">Target language</string>
+    <string name="pref_ai_translate_engine">Translation engine</string>
+    <string name="pref_ai_translate_engine_server">Server (AI, better quality)</string>
+    <string name="pref_ai_translate_engine_mlkit">On device (ML Kit, faster/offline)</string>
     <string name="pref_ai_translate_loading">AI translation: page sent, waiting for the server…</string>
     <string name="pref_ai_translate_failed">AI translation failed for this page</string>
     <string name="pref_ai_translate_status">AI: %1$d 🦜</string>

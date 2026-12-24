@@ -27,7 +27,7 @@ class TranslationOverlayView(
 
     private val density = resources.displayMetrics.density
     private val bgPaint = Paint().apply {
-        color = Color.argb(225, 0, 0, 0)
+        color = Color.argb(255, 0, 0, 0)
         style = Paint.Style.FILL
     }
     private val textPaint = Paint().apply {
@@ -79,10 +79,10 @@ class TranslationOverlayView(
 
     private fun drawTranslatedRegion(canvas: Canvas, text: String, box: RectF) {
         if (text.isBlank() || box.width() <= 2f || box.height() <= 1f) return
-        val maxWidth = box.width().coerceAtLeast(24f * density)
-        val maxFont = min(14f * density, max(10f * density, box.height() * 0.75f))
-        val minFont = 9f * density
-        val allowedHeight = box.height() * 1.8f
+        val maxWidth = (box.width() * 0.96f).coerceAtLeast(24f * density)
+        val maxFont = max(11f * density, min(box.height(), 40f * density))
+        val minFont = 7.5f * density
+        val allowedHeight = box.height() * 1.6f
 
         var chosenSize = minFont
         var chosenLines = emptyList<String>()

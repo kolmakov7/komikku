@@ -76,6 +76,60 @@ class TestOcrRegions(unittest.TestCase):
         finally:
             server.chat = orig
 
+class TestPageCache(unittest.TestCase):
+    def test_key_uses_crc_not_image(self):
+        import base64
+        import zlib
+
+        img = b"fake-image-bytes"
+        b64 = base64.b64encode(img).decode()
+        crc = zlib.crc32(img) & 0xFFFFFFFF
+        key = server.page_cache_key(b64, "en", "ru", regions=True)
+        self.assertIn("crc=%08x" % crc, key)
+        self.assertNotIn(b64, key)
+        other = base64.b64encode(img + b"x").decode()
+        self.assertNotEqual(key, server.page_cache_key(other, "en", "ru", regions=True))
+
+    def test_page_cache_roundtrip_by_crc(self):
+        import base64
+        import tempfile
+        import zlib
+        from pathlib import Path
+
+        img = b"fake-image-bytes"
+        b64 = base64.b64encode(img).decode()
+        calls = []
+        orig = (server.CACHE_DIR, server.DEBUG_DIR, server.rapid_ocr_lines, server.ocr_rapid_regions)
+        with tempfile.TemporaryDirectory() as d:
+            server.CACHE_DIR = Path(d)
+            server.DEBUG_DIR = None
+            server.rapid_ocr_lines = lambda b: [{"text": "HELLO", "bbox": [1, 2, 3, 4]}]
+
+            def fake_ocr(*a, **k):
+                calls.append(1)
+                return [{"text": "HELLO", "translated_text": "ПРИВЕТ", "bbox": [1, 2, 3, 4]}]
+
+            server.ocr_rapid_regions = fake_ocr
+            try:
+                first = server.translate_page(b64, "en", "ru", regions=True)
+                second = server.translate_page(b64, "en", "ru", regions=True)
+            finally:
+                (
+                    server.CACHE_DIR,
+                    server.DEBUG_DIR,
+                    server.rapid_ocr_lines,
+                    server.ocr_rapid_regions,
+                ) = orig
+        self.assertFalse(first["cached"])
+        self.assertTrue(second["cached"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(second["crc"], "%08x" % (zlib.crc32(img) & 0xFFFFFFFF))
+        self.assertEqual(
+            second["regions"],
+            [{"text": "HELLO", "translated_text": "ПРИВЕТ", "bbox": [1, 2, 3, 4]}],
+        )
+
+
 class TestProfile(unittest.TestCase):
     def test_merge_and_context(self):
         import tempfile

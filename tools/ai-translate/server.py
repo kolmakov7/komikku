@@ -26,6 +26,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -188,7 +189,7 @@ def _normalize_gender(value):
     return "unknown"
 
 
-def format_profile_context(profile, page_index=None):
+def format_profile_context(profile, page_index=None, chapter_id=None):
     if not profile:
         return ""
     parts = []
@@ -222,9 +223,18 @@ def format_profile_context(profile, page_index=None):
             parts.append("Персонажи: " + "; ".join(citems))
     summaries = profile.get("page_summaries") or {}
     prev = []
+    prefix = f"{chapter_id}:" if chapter_id is not None else None
     for k, v in summaries.items():
+        if prefix is not None:
+            if not str(k).startswith(prefix):
+                continue
+            idx_raw = str(k)[len(prefix):]
+        else:
+            if ":" in str(k):
+                continue
+            idx_raw = str(k)
         try:
-            idx = int(k)
+            idx = int(idx_raw)
         except (TypeError, ValueError):
             continue
         if page_index is not None and idx >= page_index:
@@ -285,7 +295,7 @@ def analyze_page_profile(series_id, groups, page_index, profile, series_title=No
     return {}
 
 
-def merge_profile(series_id, profile, analysis, page_index):
+def merge_profile(series_id, profile, analysis, page_index, chapter_id=None):
     changed = False
     glossary = profile.setdefault("glossary", {})
     if isinstance(analysis.get("glossary"), dict):
@@ -295,6 +305,8 @@ def merge_profile(series_id, profile, analysis, page_index):
             if not ks or not vs or len(ks) > 80 or len(vs) > 200:
                 continue
             if len(ks.split()) > 5 or "\n" in ks or ks.endswith((".", "!", "?")):
+                continue
+            if any(re.search(r"[А-Яа-яЁё].*[A-Za-z]|[A-Za-z].*[А-Яа-яЁё]", tok) for tok in vs.split()):
                 continue
             if ks.lower() in known or len(glossary) >= PROFILE_MAX_GLOSSARY:
                 continue
@@ -333,9 +345,14 @@ def merge_profile(series_id, profile, analysis, page_index):
     summary = analysis.get("page_summary")
     if page_index is not None and isinstance(summary, str) and summary.strip():
         summaries = profile.setdefault("page_summaries", {})
-        summaries[str(page_index)] = summary.strip()[:600]
+        summary_key = f"{chapter_id}:{page_index}" if chapter_id is not None else str(page_index)
+        summaries[summary_key] = summary.strip()[:600]
         if len(summaries) > PROFILE_MAX_SUMMARIES:
-            keys = sorted(summaries, key=lambda x: int(x) if str(x).isdigit() else 0)
+            def _summary_sort_key(item):
+                key = str(item)
+                tail = key.rsplit(":", 1)[-1]
+                return int(tail) if tail.isdigit() else 0
+            keys = sorted(summaries, key=_summary_sort_key)
             for old_key in keys[:-PROFILE_MAX_SUMMARIES]:
                 del summaries[old_key]
         changed = True
@@ -575,7 +592,7 @@ def rapid_ocr_lines(image_b64):
     return groups
 
 
-WATERMARK_RE = re.compile(r"hivetoon|1stkissmanga|kaynscan|smanqa|toonily|discord|invite you to join|translations?\s*credits?\s*goes?|ko-fi|kofi|patreon|shadoman|support me on|https?://|www\.", re.IGNORECASE)
+WATERMARK_RE = re.compile(r"hivetoon|1stkissmanga|kaynscan|smanqa|toonily|discord|invite you to join|translations?\s*credits?\s*goes?|ko-fi|kofi|patreon|shadoman|support me on|https?://|www\.|asurascans|asura\.gg|join our discord|reaper\s*scans|flame\s*scans", re.IGNORECASE)
 
 
 def is_useful_region(text):
@@ -739,6 +756,28 @@ def cache_put(key, value):
     (CACHE_DIR / f"{hashlib.sha256(key.encode()).hexdigest()}.json").write_text(json.dumps(value, ensure_ascii=False))
 
 
+PAGE_CACHE_VERSION = "page11"
+
+
+def image_crc(image_b64):
+    raw = base64.b64decode(image_b64)
+    return zlib.crc32(raw) & 0xFFFFFFFF, len(raw)
+
+
+def page_cache_key_from_crc(crc, size, source_lang, target_lang, regions=False, glossary=None, series_id=None):
+    return (
+        f"{PAGE_CACHE_VERSION}|crc={crc:08x}|size={size}|{OCR_MODEL}|{TRANSLATE_MODEL}|"
+        f"{source_lang}|{target_lang}|{glossary or ''}|{series_id or ''}|regions={regions}"
+    )
+
+
+def page_cache_key(image_b64, source_lang, target_lang, regions=False, glossary=None, series_id=None):
+    crc, size = image_crc(image_b64)
+    return page_cache_key_from_crc(
+        crc, size, source_lang, target_lang, regions=regions, glossary=glossary, series_id=series_id,
+    )
+
+
 def translate_page(
     image_b64,
     source_lang,
@@ -778,9 +817,9 @@ def translate_page_locked(
     chapter_name=None,
 ):
     glossary = glossary or DEFAULT_GLOSSARY
-    key = (
-        f"page10|{OCR_MODEL}|{TRANSLATE_MODEL}|{source_lang}|{target_lang}|{glossary}|"
-        f"{series_id or ''}|{image_b64}|regions={regions}"
+    crc, size = image_crc(image_b64)
+    key = page_cache_key_from_crc(
+        crc, size, source_lang, target_lang, regions=regions, glossary=glossary, series_id=series_id,
     )
     if (hit := cache_get(key)) is not None:
         return {**hit, "cached": True}
@@ -798,16 +837,18 @@ def translate_page_locked(
             if series_id:
                 profile = load_profile(series_id)
                 try:
+                    t0 = time.time()
                     analysis = analyze_page_profile(
                         series_id, groups, page_index, profile,
                         series_title=series_title, chapter_name=chapter_name,
                     )
                     if analysis:
                         speakers = normalized_speakers(analysis, len(groups))
-                        merge_profile(series_id, profile, analysis, page_index)
+                        merge_profile(series_id, profile, analysis, page_index, chapter_id=chapter_id)
+                    sys.stderr.write(f"profile analysis {time.time() - t0:.1f}s page={page_index}\n")
                 except Exception as e:
                     sys.stderr.write(f"profile analysis failed: {e}\n")
-                profile_context = format_profile_context(profile, page_index)
+                profile_context = format_profile_context(profile, page_index, chapter_id=chapter_id)
                 bits = []
                 if series_title:
                     bits.append(f"Произведение: {series_title}")
@@ -817,10 +858,12 @@ def translate_page_locked(
                     bits.append(f"Страница: {page_index}")
                 if bits:
                     page_context = "; ".join(bits) + "."
+            t0 = time.time()
             result = {"regions": ocr_rapid_regions(
                 image_b64, source_lang, target_lang, glossary=glossary,
                 profile_context=profile_context, speakers=speakers, page_context=page_context,
             )}
+            sys.stderr.write(f"translate {time.time() - t0:.1f}s page={page_index}\n")
         else:
             result = {"regions": []}
         if not result["regions"]:
@@ -829,6 +872,7 @@ def translate_page_locked(
         source_text = ocr_page(image_b64)
         result = {"source_text": source_text,
                   "translated_text": translate_text(source_text, source_lang, target_lang, glossary=glossary)}
+    result = {**result, "crc": f"{crc:08x}", "size": size}
     cache_put(key, result)
     return {**result, "cached": False}
 

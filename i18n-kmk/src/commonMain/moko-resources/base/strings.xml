@@ -58,6 +58,15 @@
     <string name="pref_ai_translate_prefetch_summary">Translate upcoming pages in the background</string>
     <string name="pref_ai_translate_prefetch_off">Off</string>
     <string name="pref_ai_translate_prefetch_pages">%1$d pages ahead</string>
+    <string name="action_translate_downloaded">Translate downloaded</string>
+    <string name="translate_downloaded_title">Translate downloaded chapters</string>
+    <string name="translate_downloaded_missing">Only untranslated</string>
+    <string name="translate_downloaded_all">Re-translate all</string>
+    <string name="translate_downloaded_empty">No downloaded chapters</string>
+    <string name="translate_downloaded_started">Background translation started</string>
+    <string name="translate_notifier_title">AI translation</string>
+    <string name="translate_notifier_preparing">Preparing downloaded chapters…</string>
+    <string name="translate_notifier_text">%1$s — page %2$d/%3$d</string>
     <!-- Preferences -->
       <!-- Appearance section -->
     <string name="pref_custom_theme_style">Custom theme style</string>

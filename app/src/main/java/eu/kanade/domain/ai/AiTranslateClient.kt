@@ -139,6 +139,19 @@ class AiTranslateClient(
         return regions
     }
 
+    suspend fun warmPage(
+        imageBytes: ByteArray,
+        context: AiTranslateContext? = null,
+        force: Boolean = false,
+    ) {
+        val key = cacheKey(imageBytes, context)
+        loadChapterIfNeeded(context)
+        if (!force && cache.containsKey(key)) return
+        val regions = translateWithRetry(imageBytes, context)
+        cache[key] = regions
+        persist(context, key, regions)
+    }
+
     private suspend fun translateWithRetry(
         imageBytes: ByteArray,
         context: AiTranslateContext?,

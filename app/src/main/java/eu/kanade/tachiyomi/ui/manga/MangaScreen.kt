@@ -42,6 +42,8 @@ import dev.chrisbanes.haze.HazeStyle
 import dev.chrisbanes.haze.hazeEffect
 import dev.icerock.moko.resources.StringResource
 import eu.kanade.core.util.ifSourcesLoaded
+import eu.kanade.domain.ai.AiTranslateBackground
+import eu.kanade.domain.ai.AiTranslateMode
 import eu.kanade.domain.manga.model.hasCustomCover
 import eu.kanade.domain.manga.model.toSManga
 import eu.kanade.presentation.browse.components.BulkFavoriteDialogs
@@ -61,6 +63,7 @@ import eu.kanade.presentation.theme.TachiyomiTheme
 import eu.kanade.presentation.util.AssistContentScreen
 import eu.kanade.presentation.util.Screen
 import eu.kanade.presentation.util.isTabletUi
+import eu.kanade.tachiyomi.data.download.model.Download
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.isLocalOrStub
@@ -429,6 +432,32 @@ class MangaScreen(
                 }
             }
                 .takeIf { successState.source !is StubSource },
+            onTranslateDownloaded = (
+                {
+                    val downloaded = successState.chapters
+                        .filter { it.downloadState == Download.State.DOWNLOADED }
+                        .map { it.chapter }
+                    if (downloaded.isEmpty()) {
+                        context.toast(KMR.strings.translate_downloaded_empty)
+                    } else {
+                        MaterialAlertDialogBuilder(context)
+                            .setTitle(context.stringResource(KMR.strings.translate_downloaded_title))
+                            .setItems(
+                                arrayOf(
+                                    context.stringResource(KMR.strings.translate_downloaded_missing),
+                                    context.stringResource(KMR.strings.translate_downloaded_all),
+                                ),
+                            ) { _, which ->
+                                val mode = if (which == 0) AiTranslateMode.MISSING else AiTranslateMode.ALL
+                                AiTranslateBackground.enqueue(successState.manga, downloaded, mode)
+                                context.toast(KMR.strings.translate_downloaded_started)
+                            }
+                            .setNegativeButton(context.stringResource(MR.strings.action_cancel), null)
+                            .show()
+                    }
+                    Unit
+                }
+                ).takeIf { successState.mergedData == null && successState.source !is StubSource },
             onRelatedMangasScreenClick = {
                 if (successState.isRelatedMangasFetched == null) {
                     scope.launchIO { screenModel.fetchRelatedMangasFromSource(onDemand = true) }
